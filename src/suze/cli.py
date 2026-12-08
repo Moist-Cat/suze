@@ -5,8 +5,21 @@ import json
 import sys
 from pathlib import Path
 
-from suze.client import Client, default_socket
-from suze.protocol import RemoteError
+from suze.management.client import Client, default_socket
+from suze.management.protocol import RemoteError
+from suze.management.daemon import main as daemon_main
+
+from suze.warehouse import cli
+from suze.warehouse.cli import app as warehouse_app
+
+
+def cmd_warehouse(args) -> int:
+    try:
+        # standalone_mode=False so typer returns/raises instead of sys.exit()
+        rv = warehouse_app(args.warehouse_args, standalone_mode=False)
+        return rv or 0
+    except SystemExit as e:  # typer.Exit(...)
+        return int(e.code or 0)
 
 
 def _fmt_table(rows: list[list[str]], headers: list[str]) -> str:
@@ -33,15 +46,29 @@ def cmd_list(args, client: Client) -> int:
         return 0
     rows = []
     for pid, s in sorted(data["pipelines"].items()):
-        rows.append([pid, s["status"], f"{s['completed']}/{s['total']}",
-                     str(s["failed"]), s["error"] or ""])
+        rows.append(
+            [
+                pid,
+                s["status"],
+                f"{s['completed']}/{s['total']}",
+                str(s["failed"]),
+                s["error"] or "",
+            ]
+        )
     if rows:
         print("Pipelines:")
         print(_fmt_table(rows, ["ID", "STATUS", "DONE", "FAIL", "ERROR"]))
     sched = []
     for pid, s in sorted(data["scheduler"].items()):
-        sched.append([pid, s["trigger"], "on" if s["enabled"] else "off",
-                      str(s["cost"]), s["last_status"] or "-"])
+        sched.append(
+            [
+                pid,
+                s["trigger"],
+                "on" if s["enabled"] else "off",
+                str(s["cost"]),
+                s["last_status"] or "-",
+            ]
+        )
     if sched:
         print("\nScheduler:")
         print(_fmt_table(sched, ["ID", "TRIGGER", "ENABLED", "COST", "LAST"]))
@@ -76,6 +103,7 @@ def _simple(action: str):
         else:
             print(f"{action}: {result}")
         return 0
+
     return _run
 
 
@@ -90,7 +118,6 @@ def cmd_shutdown(args, client: Client) -> int:
 
 
 def cmd_daemon(args) -> int:
-    from suze.daemon import main as daemon_main
     return daemon_main(args.config)
 
 
@@ -100,7 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    d = sub.add_parser("daemon", help="run the daemon (foreground; use systemd in prod)")
+    d = sub.add_parser(
+        "daemon", help="run the daemon (foreground; use systemd in prod)"
+    )
     d.add_argument("--config", action="append", required=True)
     d.set_defaults(func=cmd_daemon, needs_client=False)
 
@@ -122,6 +151,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("report").set_defaults(func=cmd_report)
     sub.add_parser("shutdown").set_defaults(func=cmd_shutdown)
+
+    w = sub.add_parser(
+        "warehouse",
+        add_help=False,  # <- critical, see note below
+        help="warehouse ops: plan/apply/apps/view/sync",
+    )
+    w.add_argument("warehouse_args", nargs=argparse.REMAINDER)
+    w.set_defaults(func=cmd_warehouse, needs_client=False)
+
     return p
 
 

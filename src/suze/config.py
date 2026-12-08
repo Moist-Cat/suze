@@ -16,23 +16,41 @@ from opentelemetry.sdk.metrics.export import (
     ConsoleMetricExporter,
 )
 
-APP_VERBOSE_NAME = "Suze - E.T.L. pipeline generator"
-APP_NAME = "suze"
+from suze.core.utils import Name, NameRegistry
+
+EXPORT_TIMEOUT_SEC = 2  # gRPC call timeout (seconds)
+EXPORT_TIMEOUT_MS = 2_000  # processor/reader timeout (ms)
+
+root_registry = NameRegistry("root")
+root_name = Name(
+    "suze", "library", separator=".", verbose_name="Suze - E.T.L. pipeline generator"
+)
+# logical instances in the program (as opposed to class metadata)
+instance_name = Name("instance", "runtime-object")
+
+CONFIG_NAME = root_name.derive(
+    "config", "library-configuration-variables", separator="_", transform=str.upper
+)
+
+APP_VERBOSE_NAME = root_name.verbose_name
+APP_NAME = root_name.name
 BASE_DIR = Path(__file__).parent
-CACHE_DIR = Path(os.getenv("SUZE_CACHE_DIR", BASE_DIR / "cache"))
+CACHE_DIR = Path(
+    os.getenv(CONFIG_NAME.derive("cachedir", "variable").v, BASE_DIR / "cache")
+)
 
 # Config
-DEBUG = os.getenv("SUZE_DEBUG", False)
-FILE_LOGGING = os.getenv("SUZE_FILELOGGING", True)
+DEBUG = os.getenv(CONFIG_NAME.derive("debug", "variable").v, False)
+FILE_LOGGING = os.getenv(CONFIG_NAME.derive("filelogging", "variable").v, True)
 if isinstance(FILE_LOGGING, str) and not FILE_LOGGING.strip():
     FILE_LOGGING = False
-DISABLE = True
+DISABLE = os.getenv(CONFIG_NAME.derive("disabletelemetry").v, False)
 
 # Initialize OpenTelemetry once (singleton pattern)
 _otel_initialized = False
 
 
-def init_opentelemetry(service_name: str = "suze"):
+def init_opentelemetry(service_name: str = root_name):
     """Initialize OpenTelemetry with OTLP exporter"""
     global _otel_initialized
 
@@ -52,16 +70,32 @@ def init_opentelemetry(service_name: str = "suze"):
     # Initialize tracing
     if not DISABLE:
         trace_provider = TracerProvider(resource=resource)
-        span_exporter = OTLPSpanExporter() if DEBUG is False else ConsoleSpanExporter()
-        trace_provider.add_span_processor(BatchSpanProcessor(span_exporter))
+        span_exporter = (
+            OTLPSpanExporter(timeout=EXPORT_TIMEOUT_SEC)
+            if DEBUG is False
+            else ConsoleSpanExporter()
+        )
+        trace_provider.add_span_processor(
+            BatchSpanProcessor(
+                span_exporter,
+                max_queue_size=2_048,  # bounded queue -> drops instead of blocking
+                schedule_delay_millis=2_000,
+                max_export_batch_size=512,
+                export_timeout_millis=EXPORT_TIMEOUT_MS,  # default 30_000!
+            )
+        )
         trace.set_tracer_provider(trace_provider)
 
         # Initialize metrics
         metric_exporter = (
-            OTLPMetricExporter() if DEBUG is False else ConsoleMetricExporter()
+            OTLPMetricExporter(timeout=EXPORT_TIMEOUT_SEC)
+            if DEBUG is False
+            else ConsoleMetricExporter()
         )
         reader = PeriodicExportingMetricReader(
-            exporter=metric_exporter, export_interval_millis=5000
+            metric_exporter,
+            export_interval_millis=30_000,  # don't hammer a dead collector
+            export_timeout_millis=EXPORT_TIMEOUT_MS,  # default 30_000!
         )
         meter_provider = MeterProvider(resource=resource, metric_readers=[reader])
         metrics.set_meter_provider(meter_provider)
@@ -142,3 +176,10 @@ LOGGERS = {
 }
 
 logging.config.dictConfig(LOGGERS)
+
+global_logger = logging.getLogger("global")
+
+variables = []
+for var in root_name.walk(["config"]):
+    variables.append(var.v)
+global_logger.info("Available configuration variables: %s", variables)

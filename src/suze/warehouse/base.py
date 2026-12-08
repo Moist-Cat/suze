@@ -1,0 +1,26 @@
+from typing import Protocol, Sequence
+
+
+class Warehouse(Protocol):
+    def ensure_hub_rows(self, table: str, key: str, ids: Sequence[str]) -> None: ...
+
+    def upsert(
+        self,
+        table: str,
+        primary_key: list[str],
+        columns: list[str],
+        rows: list[dict],
+    ) -> None: ...
+
+    def query(self, sql: str) -> list[dict]: ...
+
+    # DDL — used by `suze warehouse plan/apply`
+    def table_exists(self, table: str) -> bool: ...
+    def table_columns(self, table: str) -> dict[str, str]: ...  # name -> pg_type
+    def create_table(
+        self, table: str, columns: dict[str, str], primary_key: list[str]
+    ) -> None: ...
+    def add_column(self, table: str, name: str, type_: str) -> None: ...
+    def create_or_replace_view(self, name: str, sql: str) -> None: ...
+
+    def view_exists(self, name: str) -> bool: ...
