@@ -41,7 +41,7 @@ class CacheBackend(ABC):
         self.access_count = metadata.get("access", {})
         self.key_ttl = metadata.get("ttl", {})
 
-        self.logger.info(
+        self.logger.debug(
             f"Initialized cache backend: {self.__class__.__name__}",
             extra={
                 "cache.default_ttl": default_ttl,

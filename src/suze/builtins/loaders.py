@@ -7,21 +7,23 @@ data transformation operations.
 
 import json
 import csv
+from collections import defaultdict
+from enum import Enum
 from pathlib import Path
 import asyncio
-from typing import Callable
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import importlib
+import logging
 
 for name in ("aiohttp", "aiofiles", "sqlalchemy"):
     try:
         globals()[name] = importlib.import_module(name)
     except ImportError:
         pass
-import aiofiles
-import sqlalchemy
 
 from suze.meta.log import get_logger
 from suze.core.retry import with_retry, RetryConfig
+from suze.meta.deps import requires
 
 
 logger = get_logger("loader")
@@ -29,6 +31,7 @@ logger = get_logger("loader")
 
 # I/O
 # file system
+@requires("aiofiles", hint="pip install aiofiles # for suze.builtins.loaders.text_loader, default loader for text files")
 async def text_loader(file_path: Path) -> str:
     """Asynchronously loads a text file.
 
@@ -91,7 +94,7 @@ async def mloader(file_path: Path, glob: str, loader, max_concurrency: int = 50)
     sem = asyncio.Semaphore(max_concurrency)
 
     async def _limited(path: Path):
-        async with sem:               # only N loaders in flight at once
+        async with sem:  # only N loaders in flight at once
             return await loader(path)
 
     reqs = [_limited(p) for p in file_path.glob(glob)]
@@ -179,6 +182,7 @@ async def log_loader(file_path: Path):
 
 
 # db
+@requires("sqlalchemy", hint="pip install sqlalchemy # for suze.builtins.loader.db_loader")
 async def db_loader(uri: str, query: str):
     engine = sqlalchemy.create_engine(uri)
 
@@ -269,196 +273,402 @@ async def http_loader(
 
 
 # in memory
-async def merge_loader(
-    data_dict,
-    target=None,
-    merge_strategy="aggregate",
-    selector=None,
-    auto_index=False,
-    strict=True,
-):
-    """Merges data from multiple sources based on a target field.
+class ConflictPolicy(str, Enum):
+    """How to resolve a field that is present in both matched records.
 
-    This function performs an in-memory join operation similar to SQL JOIN.
-    It can also function as a filter when no target is specified.
+    Only ``AGGREGATE`` and ``RAISE`` are associative; ``OVERWRITE`` and
+    ``IGNORE`` depend on the order of the fold (i.e. on source order).
+    """
+
+    AGGREGATE = "aggregate"   # collect conflicting values into a list
+    OVERWRITE = "overwrite"   # incoming (right) value wins
+    IGNORE = "ignore"         # existing (left) value wins
+    RAISE = "raise"           # error on any field conflict
+
+
+#: Custom handler.  Receives ``(old_value, new_value, field, merged_record,
+#: incoming_record)`` and returns the resolved value.  Mirrors the old
+#: ``merge_strategy`` callable signature.
+ConflictCallable = Callable[[Any, Any, str, dict, dict], Any]
+
+ConflictSpec = ConflictPolicy | ConflictCallable
+OnMissing = Literal["error", "skip", "null"]
+JoinHow = Literal["inner", "left", "right", "outer"]
+
+_SKIP = object()
+
+
+# ---------------------------------------------------------------------------
+# Internals
+# ---------------------------------------------------------------------------
+
+def _extract_key(
+    record: Any,
+    on: str,
+    on_missing: OnMissing,
+    side: str,
+) -> Any:
+    """Return the join key of ``record``, or ``_SKIP`` if it must be dropped.
+
+    ``None`` is returned as-is when ``on_missing == "null"``; ``None`` keys
+    are never matched (SQL ``NULL`` semantics).
+    """
+    if not isinstance(record, dict):
+        if on_missing == "error":
+            raise TypeError(
+                f"Expected dict record from {side!r}, got {type(record).__name__}"
+            )
+        logger.debug("Skipping non-dict record from %s: %r", side, record)
+        return _SKIP
+
+    if on not in record:
+        if on_missing == "error":
+            raise KeyError(
+                f"Key field {on!r} missing from {side!r} record: {record!r}"
+            )
+        if on_missing == "skip":
+            logger.debug(
+                "Skipping %s record without key %r: %r", side, on, record
+            )
+            return _SKIP
+        if on_missing == "null":
+            return None
+        raise ValueError(f"Unknown on_missing value: {on_missing!r}")
+
+    value = record[on]
+    if value is None:
+        if on_missing == "error":
+            raise ValueError(
+                f"Null key for field {on!r} in {side!r} record: {record!r}"
+            )
+        if on_missing == "skip":
+            logger.debug(
+                "Skipping %s record with null key %r: %r", side, on, record
+            )
+            return _SKIP
+        return None
+
+    try:
+        hash(value)
+    except TypeError as exc:
+        raise ValueError(
+            f"Key field {on!r} must be hashable, got {value!r}"
+        ) from exc
+
+    return value
+
+
+def _resolve_conflict(
+    policy: ConflictSpec,
+    old: Any,
+    new: Any,
+    field: str,
+    merged: dict,
+    incoming: dict,
+) -> Any:
+    if callable(policy):
+        return policy(old, new, field, merged, incoming)
+
+    if policy == ConflictPolicy.AGGREGATE:
+        # Match old behavior: promote scalar→list on first conflict,
+        # then extend.  Uses ``+`` (not ``.append``) so inputs are never
+        # mutated in place.
+        if isinstance(old, list):
+            return old + [new]
+        return [old, new]
+
+    if policy == ConflictPolicy.OVERWRITE:
+        return new
+
+    if policy == ConflictPolicy.IGNORE:
+        return old
+
+    if policy == ConflictPolicy.RAISE:
+        raise ValueError(f"Conflict on field {field!r}: {old!r} vs {new!r}")
+
+    raise ValueError(f"Unknown conflict policy: {policy!r}")
+
+
+def _merge_pair(
+    left: dict,
+    right: dict,
+    on: str,
+    conflict: ConflictSpec,
+    conflict_per_field: Mapping[str, ConflictSpec] | None,
+) -> dict:
+    """Merge one matched ``(left, right)`` pair into a new dict.
+
+    The key field ``on`` is written once from ``left`` and never participates
+    in conflict resolution.  Inputs are not mutated.
+    """
+    merged = dict(left)
+    overrides = conflict_per_field or {}
+
+    for field, value in right.items():
+        if field == on:
+            # Left is authoritative for the key.  (In a valid record the
+            # left side always carries the key, so this branch is a no-op.)
+            continue
+        if field not in merged:
+            merged[field] = value
+            continue
+        policy = overrides.get(field, conflict)
+        merged[field] = _resolve_conflict(
+            policy, merged[field], value, field, merged, right
+        )
+
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Binary join
+# ---------------------------------------------------------------------------
+
+def join_two(
+    left: Sequence[dict],
+    right: Sequence[dict],
+    *,
+    on: str,
+    how: JoinHow = "left",
+    conflict: ConflictSpec = ConflictPolicy.AGGREGATE,
+    conflict_per_field: Mapping[str, ConflictSpec] | None = None,
+    on_missing: OnMissing = "error",
+) -> list[dict]:
+    """SQL-like join of two record sequences on a shared key.
+
+    Duplicate keys *within* one side produce a cross-product (multiple
+    output rows), matching SQL.  If you need within-source aggregation,
+    preprocess the source before joining.
 
     Args:
-        data_dict: Dictionary where keys are source identifiers and values
-            are data (lists or single items) from each source.
-        target: Field name to join on. If None, no merging is performed and
-            data is returned as a list of records.
-        merge_strategy: How to handle field conflicts when merging:
-            - "aggregate": Collect conflicting values into a list (default).
-            - "overwrite": Use the latest value.
-            - "ignore": Keep the first value.
-            - Callable: A custom function that receives (old_value, new_value,
-              merged_record, new_record) and returns the merged value.
-        selector: Set of source identifiers to include in the merge.
-            If None, includes all sources.
-        auto_index: If True, automatically generates target field values
-            based on record position when target field is missing.
-        strict: If True, only merges records that exist in the master table
-            (first source in data_dict). If False, creates new entries for
-            records from any source.
+        left: Left record list.
+        right: Right record list.
+        on: Name of the join key field.
+        how: Join type: ``"inner"``, ``"left"``, ``"right"``, or ``"outer"``.
+        conflict: Default policy for fields present in both matched records.
+        conflict_per_field: Optional per-field overrides.  Fields not listed
+            fall back to ``conflict``.
+        on_missing: What to do when a record lacks ``on`` or has ``None``:
+            ``"error"`` (raise), ``"skip"`` (drop the record), or
+            ``"null"`` (treat key as ``None``; null keys never match).
 
     Returns:
-        List of merged dictionaries. When target is None, returns a flattened
-        list of all records.
+        A new list of dicts.  Inputs are not mutated.
 
-    Raises:
-        ValueError: If merge_strategy is unknown or if target field contains
-            list values.
-
-    Example:
-        >>> data = {
-        ...     'source1': [{'id': 1, 'name': 'Alice'}, {'id': 2, 'name': 'Bob'}],
-        ...     'source2': [{'id': 1, 'age': 30}, {'id': 2, 'age': 25}]
-        ... }
-        >>> merged = await merge_loader(data, target='id')
-        >>> # merged = [
-        >>> #     {'id': 1, 'name': 'Alice', 'age': 30},
-        >>> #     {'id': 2, 'name': 'Bob', 'age': 25}
-        >>> # ]
+    Notes:
+        * The key field is written once (from the left side on matched rows,
+          from whichever side supplied it on unmatched rows) and is never
+          subject to ``conflict``.
+        * ``how="right"`` keeps every right record; ``conflict`` semantics
+          are unchanged (right is still the "incoming" side for ``OVERWRITE``).
+        * ``on_missing="null"`` is the SQL-consistent option for records
+          that legitimately carry a null key.
     """
-    if not data_dict:
-        return data_dict
-    # merge_loader is important
-    logger.info(
-        f"Starting merge loader with target field: '{target}', strategy: '{merge_strategy}'"
-    )
-    logger.debug(f"Input data has {len(data_dict)} sources")
+    if how not in ("inner", "left", "right", "outer"):
+        raise ValueError(f"Unknown join type: {how!r}")
 
-    table = []
-    lookup_table = {}
-    selector = selector or set(data_dict.keys())
-    # order is kept
-    master_table = list(data_dict)[0]
+    # Index right records by key.  Null keys are excluded from the index
+    # (they never match) but retained in ``right_records`` for outer/right.
+    right_by_key: dict[Any, list[tuple[int, dict]]] = defaultdict(list)
+    right_records: list[tuple[int, dict, Any]] = []
+    for idx, rec in enumerate(right):
+        key = _extract_key(rec, on, on_missing, side="right")
+        if key is _SKIP:
+            continue
+        right_records.append((idx, rec, key))
+        if key is not None:
+            right_by_key[key].append((idx, rec))
 
-    for dep_id, data in data_dict.items():
-        # sanity check
-        if auto_index:
-            baseline = len(data_dict[master_table])
-            msg = (
-                "Auto-indexing is enabled but"
-                f"the dependencies ({data_dict.keys()}) don't have "
-                f"the same number of items ({len(data)}, {baseline})"
-            )
-            check = len(data) == baseline
-            assert check, msg
-        logger.debug(f"Processing data from source: {dep_id}")
-        if dep_id not in selector:
-            logger.debug(
-                "Skipping dependency in merge ('%s' is not in selector)", dep_id
-            )
+    result: list[dict] = []
+    matched_right: set[int] = set()
+
+    for lrec in left:
+        lkey = _extract_key(lrec, on, on_missing, side="left")
+        if lkey is _SKIP:
             continue
 
-        if not isinstance(data, list):
-            data = [data]
-            logger.warning("Converted non-list data to list with 1 element")
+        matches = right_by_key.get(lkey, ()) if lkey is not None else ()
 
-        logger.debug(f"Processing {len(data)} records from source {dep_id}")
+        if matches:
+            for ridx, rrec in matches:
+                matched_right.add(ridx)
+                result.append(
+                    _merge_pair(lrec, rrec, on, conflict, conflict_per_field)
+                )
+        elif how in ("left", "outer"):
+            # Unmatched left record — appears as-is (null keys included)
+            result.append(dict(lrec))
 
-        for record_idx, record in enumerate(data):
-            if not target:
-                table.append(record)
-                continue
+    if how in ("right", "outer"):
+        for ridx, rrec, _key in right_records:
+            if ridx not in matched_right:
+                result.append(dict(rrec))
 
-            if not isinstance(record, dict):
-                logger.debug(f"Skipping non-dict record: {record}")
-                continue
+    return result
 
-            if target not in record:
-                if auto_index:
-                    record[target] = table[record_idx][target]
-                    logger.debug(
-                        "Adding automatic index (%s) for for %s", target, record
-                    )
-                else:
-                    logger.error(
-                        f"Target field '{target}' not found in {record} from source {dep_id}"
-                    )
-                    # we don't raise an error because it could
-                    # be a missing field
-                    # that said, we can not merge it here
-                    continue
 
-            on_value = record[target]
-            if on_value is None and not auto_index:
+# ---------------------------------------------------------------------------
+# N-way fold
+# ---------------------------------------------------------------------------
+
+def merge_all(
+    sources: Mapping[str, Sequence[dict]],
+    *,
+    on: str,
+    master: str,
+    how: Literal["inner", "left", "outer"] = "left",
+    conflict: ConflictSpec = ConflictPolicy.AGGREGATE,
+    conflict_per_field: Mapping[str, ConflictSpec] | None = None,
+    on_missing: OnMissing = "error",
+) -> list[dict]:
+    """Left-fold every source onto ``master`` via :func:`join_two`.
+
+    Args:
+        sources: Mapping of source-id → record sequence.
+        on: Join key field name.
+        master: Source id used as the initial left table.  Must be a key
+            in ``sources``.
+        how: Uniform join type applied at every fold step.  ``"right"`` is
+            rejected: right-joining along a fold produces incoherent
+            semantics (the master drifts).  Use ``join_two`` directly if
+            you need right-join patterns.
+        conflict, conflict_per_field, on_missing: As in :func:`join_two`.
+
+    Returns:
+        Merged record list.
+
+    Notes:
+        * The fold is ``reduce(join_two, [sources[k] for k in sources if k
+          != master], initializer=sources[master])``.  Source order beyond
+          ``master`` affects results only for non-associative conflict
+          policies (``OVERWRITE`` / ``IGNORE``).
+        * For per-step strategies, call :func:`join_two` yourself inside
+          ``functools.reduce`` — that is the escape hatch.
+    """
+    if master not in sources:
+        raise KeyError(
+            f"Master source {master!r} not in sources: {list(sources)}"
+        )
+    if how == "right":
+        raise ValueError(
+            "merge_all does not support how='right'; "
+            "use join_two directly if you need right-join fold semantics."
+        )
+    if how not in ("inner", "left", "outer"):
+        raise ValueError(f"Unknown join type: {how!r}")
+
+    ordered = [master] + [k for k in sources if k != master]
+    acc = list(sources[master])
+
+    for src in ordered[1:]:
+        acc = join_two(
+            acc,
+            sources[src],
+            on=on,
+            how=how,
+            conflict=conflict,
+            conflict_per_field=conflict_per_field,
+            on_missing=on_missing,
+        )
+
+    return acc
+
+# ---------------------------------------------------------------------------
+# Preprocessing / flattening escape hatches
+# ---------------------------------------------------------------------------
+
+def select(
+    sources: Mapping[str, Sequence[dict]],
+    keys: Iterable[str],
+) -> dict[str, list[dict]]:
+    """Filter ``sources`` to the given identifiers.
+
+    Escape hatch for the old ``selector`` argument.  Returns a new dict;
+    input is not mutated.
+    """
+    wanted = set(keys)
+    return {k: list(v) for k, v in sources.items() if k in wanted}
+
+
+def align_by_position(
+    sources: Mapping[str, Sequence[dict]],
+    *,
+    key: str,
+    require_equal_lengths: bool = True,
+) -> dict[str, list[dict]]:
+    """Synthesize ``key`` from list position where it is absent.
+
+    Escape hatch for the old ``auto_index=True`` behavior.  This is a
+    normalization step — run it *before* joining so the join itself only
+    ever sees a well-formed key column.
+
+    Args:
+        sources: Source records.
+        key: Name of the key field to fill in.
+        require_equal_lengths: If ``True`` (default, matching the old
+            ``assert``), raise if any two sources have different lengths.
+            Set ``False`` to allow ragged sources.
+
+    Returns:
+        A new mapping.  Records that already carry ``key`` are passed
+        through by reference; records that do not are shallow-copied so
+        the caller's data is not mutated.
+    """
+    lengths = {name: len(recs) for name, recs in sources.items()}
+    if require_equal_lengths and len(set(lengths.values())) > 1:
+        raise ValueError(f"Sources have mismatched lengths: {lengths}")
+
+    out: dict[str, list[dict]] = {}
+    for name, records in sources.items():
+        aligned: list[dict] = []
+        for i, rec in enumerate(records):
+            if not isinstance(rec, dict):
                 logger.debug(
-                    f"Skipping record with no value for target field '{target}'"
+                    "align_by_position: skipping non-dict record from %s: %r",
+                    name, rec,
                 )
                 continue
-
-            merged = {}
-            if isinstance(on_value, list):
-                raise ValueError(f"Invalid key value {target}: {on_value} in {record}")
-            if on_value not in lookup_table:
-                if (dep_id != master_table) and strict:
-                    # Can not join records
-                    logger.debug(f"Can not join records: {on_value}")
-                    continue
-                idx = len(table)
-                lookup_table[on_value] = idx
-                table.append(merged)
-                logger.debug(f"Created new merged entry for target value: {on_value}")
+            if key in rec:
+                aligned.append(rec)
             else:
-                idx = lookup_table[on_value]
-                merged = table[idx]
+                new_rec = dict(rec)
+                new_rec[key] = i
+                aligned.append(new_rec)
+        out[name] = aligned
+    return out
+
+
+def flatten(
+    sources: Mapping[str, Iterable[dict]],
+    *,
+    selector: Iterable[str] | None = None,
+) -> list[dict]:
+    """Concatenate all records from selected sources into one list.
+
+    Escape hatch for the old ``merge_loader(target=None)`` path.  Does
+    not perform any joining or conflict resolution.
+
+    Args:
+        sources: Mapping of source-id → iterable of records.
+        selector: Optional subset of source ids to include.  If ``None``,
+            all sources are included.
+
+    Returns:
+        A list of records in source-iteration order.
+    """
+    wanted = set(selector) if selector is not None else None
+    result: list[dict] = []
+    for name, records in sources.items():
+        if wanted is not None and name not in wanted:
+            continue
+        for rec in records:
+            if not isinstance(rec, dict):
                 logger.debug(
-                    f"Using existing merged entry for target value: {on_value}"
+                    "flatten: skipping non-dict record from %s: %r", name, rec
                 )
-
-            for field, value in record.copy().items():  # the record may change
-                if field == target:
-                    merged[field] = value
-                    continue
-
-                if field in merged:
-                    logger.debug(
-                        f"Field conflict for '{field}' in target '{on_value}' - applying {merge_strategy} strategy"
-                    )
-                    # Apply merge strategy
-                    if merge_strategy == "aggregate":
-                        if isinstance(merged[field], list):
-                            merged[field].append(value)
-                            logger.debug(
-                                f"Aggregated value to existing list for field '{field}'"
-                            )
-                        else:
-                            merged[field] = [merged[field], value]
-                            logger.debug(
-                                f"Created new list for field '{field}' with aggregated values"
-                            )
-                    elif merge_strategy == "overwrite":
-                        merged[field] = value
-                        logger.debug(f"Overwrote field '{field}' with new value")
-                    elif merge_strategy == "ignore":
-                        # Keep existing value
-                        logger.debug(
-                            f"Ignored new value for field '{field}' (keeping existing)"
-                        )
-                        pass
-                    elif merge_strategy == "raise":
-                        raise ValueError(
-                            f"Duplicate field '{field}' detected in {dep_id}"
-                        )
-                    elif isinstance(merge_strategy, Callable):
-                        logger.debug(
-                            f"Using callable {merge_strategy} to decide what to do"
-                        )
-                        merged[field] = merge_strategy(
-                            merged[field], value, field, merged, record
-                        )
-
-                    else:
-                        logger.error(f"Unknown merge strategy: {merge_strategy}")
-                        raise ValueError(f"Unknown merge strategy {merge_strategy}")
-                else:
-                    merged[field] = value
-                    logger.debug(f"Set field '{field}' with new value")
-
-    logger.info(f"Merge completed. Final table has {len(table)} entries")
-    return table
+                continue
+            result.append(rec)
+    return result
 
 
 async def split_loader(requests, return_exceptions=False):

@@ -29,10 +29,17 @@ class CoreItem(BaseModel):
 
     @model_validator(mode="after")
     def _run_checks(self):
+        codes = set()
+        # don't re-add warnings
+        for warn in self.warnings:
+            codes.add(warn.code)
+
         for check in type(self).__checks__:
             if not check.predicate(self):
                 warn = check.to_warning(self)
                 if check.severity == Severity.ERROR:
                     raise ValueError(warn)
-                self.warnings.append(warn)
+                if warn.code not in codes:
+                    self.warnings.append(warn)
+                codes.add(warn.code)
         return self

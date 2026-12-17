@@ -8,7 +8,13 @@ try:
 except ImportError:
     pass
 
+try:
+    from selectolax.lexbor import LexborHTMLParser
+except ImportError:
+    pass
+
 from suze.meta.log import get_logger
+from suze.meta.deps import requires
 
 
 logger = get_logger("search")
@@ -129,7 +135,12 @@ def binary_search(data, dependencies, query: Any = None, key: str = None):
     return results
 
 
-# html
+_VALID_BUILDERS = ("bs4", "selectolax")
+
+
+@requires(
+    lambda p: ("selectolax",) if p.get("tree_builder") == "selectolax" else ("bs4",)
+)
 def html_search(
     data: str | list[str],
     dependencies,
@@ -139,14 +150,24 @@ def html_search(
     query=None,
     fill=True,
     parser=None,
+    bs4_parser="html.parser",
+    tree_builder="bs4",
     **kwargs,
 ) -> list:
     """
-    Search strategy for HTML ASTs using BeautifulSoup4.
-    `fill`: Wheter to fill with empty records to return a result of the same size.
-        It helps to keep a record of empty/invalid values and is on by default.
+    Search strategy for HTML ASTs.
+
+    tree_builder: "bs4" (default, backward compatible) or "selectolax".
+
+    With selectolax, `args` must be tag names and `kwargs` must be
+    CSS-expressible attributes (string values or True for existence).
+    Regexes / callables / lists fall back to a manual predicate scan
+    (correct but slower than native CSS).
     """
-    del dependencies  # contextual search is unnecessary in web pages
+    del dependencies
+
+    if tree_builder not in _VALID_BUILDERS:
+        raise ValueError(f"tree_builder must be one of {_VALID_BUILDERS}")
 
     if not args and not kwargs and not get_attrs:
         return data
@@ -162,45 +183,200 @@ def html_search(
             "query is only supported for requests that only fetch the text present in the page."
             "One query that covers multiple (or no) attributes is ambiguous."
         )
+    # matches_query(item, ..., accessor=None) uses item[attr]; selectolax
+    # Nodes don't support __getitem__, so query only works for the text case.
+    if (
+        query is not None
+        and tree_builder == "selectolax"
+        and search_attrs != [get_text]
+    ):
+        raise NotImplementedError(
+            "selectolax tree_builder with query requires search_attrs == ['full_text']"
+        )
 
-    fetch_all = False
-    if "*" in get_attrs:
-        fetch_all = True
+    fetch_all = "*" in get_attrs
 
     if not isinstance(data, list):
         data = [data]
-    results = []
+
+    results: list = []
     for page in data:
-        soup = BeautifulSoup(page, "html.parser")
-        res = soup.find_all(*args, **kwargs)
+        tree = _parse_tree(page, tree_builder, bs4_parser)
+        res = _tree_find_all(tree, tree_builder, *args, **kwargs)
+
         if not res and fill:
-            # add empty result
             results.append({})
+
         for item in res:
-            itemey = {}
+            itemey: dict = {}
             if fetch_all:
-                itemey = item.attrs.copy()
-                itemey[get_text] = item.text
+                itemey = _tree_attrs(item, tree_builder).copy()
+                itemey[get_text] = _tree_text(item, tree_builder)
             elif parser is not None:
                 itemey = parser(item)
             else:
-                # filter
                 if search_attrs == [get_text]:
-                    accessor = lambda _: i.text
+                    accessor = lambda it: _tree_text(it, tree_builder)
                 else:
-                    # default
                     accessor = None
+
                 if query and not matches_query(
                     item, query, search_attrs, accessor=accessor
                 ):
                     continue
 
+                attrs = _tree_attrs(item, tree_builder)
                 for attr in get_attrs:
-                    if attr == get_text:
-                        val = item.text
-                    else:
-                        val = item[attr]
+                    itemey[attr] = (
+                        _tree_text(item, tree_builder)
+                        if attr == get_text
+                        else attrs[attr]
+                    )
 
-                    itemey[attr] = val
             results.append(itemey)
+
     return results
+
+
+# ---------------------------------------------------------------------------
+# Tree-builder dispatch
+# ---------------------------------------------------------------------------
+
+
+def _parse_tree(page, tree_builder: str, bs4_parser: str):
+    if tree_builder == "bs4":
+        return BeautifulSoup(page, bs4_parser)
+    return LexborHTMLParser(page)
+
+
+def _tree_attrs(item, tree_builder: str) -> dict:
+    return item.attrs if tree_builder == "bs4" else item.attributes
+
+
+def _tree_text(item, tree_builder: str) -> str:
+    return item.text if tree_builder == "bs4" else item.text()
+
+
+def _tree_find_all(tree, tree_builder: str, *args, **kwargs):
+    if tree_builder == "bs4":
+        return tree.find_all(*args, **kwargs)
+    selector = _css_from_find_args(args, kwargs)
+    if selector is not None:
+        return tree.css(selector)
+    return _iterate_and_filter(tree, args, kwargs)
+
+
+def _css_from_find_args(args, kwargs):
+    """Translate bs4 find_all(*args, **kwargs) to a CSS selector, or None."""
+    tag_parts: list[str] = []
+    for a in args:
+        if isinstance(a, str):
+            tag_parts.append(a)
+        elif isinstance(a, (list, tuple)):
+            for t in a:
+                if not isinstance(t, str):
+                    return None
+                tag_parts.append(t)
+        else:
+            return None
+    tag_sel = ",".join(tag_parts) if tag_parts else "*"
+
+    attr_parts: list[str] = []
+    for k, v in kwargs.items():
+        if k == "attrs":
+            if not isinstance(v, dict):
+                return None
+            for ak, av in v.items():
+                p = _css_attr(ak, av)
+                if p is None:
+                    return None
+                attr_parts.append(p)
+        else:
+            p = _css_attr(k, v)
+            if p is None:
+                return None
+            attr_parts.append(p)
+
+    return tag_sel + "".join(attr_parts)
+
+
+def _css_attr(key: str, value) -> str | None:
+    if key == "class_":
+        key = "class"
+    if value is True:
+        return f"[{key}]"
+    if isinstance(value, str):
+        if key == "class":
+            return f'[class~="{value}"]'
+        return f'[{key}="{value}"]'
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Manual fallback: full bs4-compatible predicate scan (rarely hit)
+# ---------------------------------------------------------------------------
+
+
+def _iterate_and_filter(tree, args, kwargs):
+    return [n for n in tree.iter() if _node_matches(n, args, kwargs)]
+
+
+def _node_matches(node, args, kwargs) -> bool:
+    if args:
+        tag = node.tag or ""
+        if not any(_tag_matches(tag, a) for a in args):
+            return False
+    for k, v in kwargs.items():
+        if k == "attrs":
+            if not isinstance(v, dict):
+                return False
+            for ak, av in v.items():
+                if not _attr_match(node, ak, av):
+                    return False
+        elif not _attr_match(node, k, v):
+            return False
+    return True
+
+
+def _tag_matches(tag: str, arg) -> bool:
+    if isinstance(arg, str):
+        return tag == arg
+    if isinstance(arg, (list, tuple)):
+        return tag in arg
+    if callable(arg):
+        try:
+            return bool(arg(tag))
+        except Exception:
+            return False
+    if hasattr(arg, "search"):
+        return bool(arg.search(tag))
+    return False
+
+
+def _attr_match(node, key: str, value) -> bool:
+    if key == "class_":
+        key = "class"
+    attrs = node.attributes
+    if value is True:
+        return key in attrs
+    if value is False:
+        return key not in attrs
+    if key not in attrs:
+        return False
+    actual = attrs[key]
+    if isinstance(value, str):
+        return value in (actual or "").split() if key == "class" else actual == value
+    if callable(value):
+        try:
+            return bool(value(actual))
+        except Exception:
+            return False
+    if hasattr(value, "search"):
+        return bool(value.search(actual or ""))
+    if isinstance(value, (list, tuple)):
+        return (
+            any(v in (actual or "").split() for v in value)
+            if key == "class"
+            else actual in value
+        )
+    return False

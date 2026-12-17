@@ -78,10 +78,10 @@ class Application:
         self.satellites[name] = spec
         return spec
 
-    def sink(self, pipeline_name: str):
+    def sink(self, pipeline_name: str, **kwargs):
         if pipeline_name not in self.satellites:
             raise KeyError(f"{self.name}: pipeline {pipeline_name!r} not registered")
-        return LazySink(lambda: _make_sink(self.name, pipeline_name))
+        return LazySink(lambda: _make_sink(self.name, pipeline_name, **kwargs))
 
     # ---- read path ----
 
@@ -104,11 +104,13 @@ class Application:
         return spec
 
 
-def _make_sink(app_name: str, pipeline_name: str):
+def _make_sink(app_name: str, pipeline_name: str, **kwargs):
     """Deferred: resolve the default warehouse only when first write happens."""
     from suze.warehouse import get_warehouse
     from suze.warehouse.registry import get_app
     from suze.warehouse.sink import SatelliteSink
 
     app = get_app(app_name)
-    return SatelliteSink(warehouse=get_warehouse(), spec=app.satellites[pipeline_name])
+    return SatelliteSink(
+        warehouse=get_warehouse(), spec=app.satellites[pipeline_name], **kwargs
+    )

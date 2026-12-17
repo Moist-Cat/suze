@@ -265,7 +265,7 @@ def _collect_audit_findings(
             try:
                 record = model_for_columns(
                     spec.model,
-                    warehouse.strip_metadata(row),
+                    stripped,
                     columnar_fields=spec.columnar_fields,
                 )
             except ColumnDecodingError as e:
@@ -297,7 +297,9 @@ def _collect_audit_findings(
 
     return report
 
+
 # ---- formatting ----------------------------------------------------------
+
 
 def _fmt_num(v: float | None) -> str:
     if v is None:
@@ -410,22 +412,24 @@ def _emit_audit_text(
         for code, n in codes.most_common(5):
             typer.echo(f"    {n:>6}  {code}")
 
+
 def _profile_to_json(p: ColumnProfile) -> dict[str, Any]:
     return {
-        "rows":     p.rows,
+        "rows": p.rows,
         "non_null": p.non_null,
-        "nulls":    p.nulls,
+        "nulls": p.nulls,
         "null_rate": (p.nulls / p.rows) if p.rows else 0.0,
         "distinct": p.distinct,
-        "numeric":  p.is_numeric,
-        "min":  p.min,
-        "max":  p.max,
+        "numeric": p.is_numeric,
+        "min": p.min,
+        "max": p.max,
         "mean": p.mean,
-        "p50":  p.p50,
-        "p95":  p.p95,
-        "p99":  p.p99,
+        "p50": p.p50,
+        "p95": p.p95,
+        "p99": p.p99,
         "top": [{"value": v, "count": c} for v, c in p.top],
     }
+
 
 def _emit_audit_json(report: AuditReport, findings: list[AuditFinding]) -> None:
     codes = Counter(f.code for f in findings if f.code)
@@ -480,10 +484,11 @@ def cmd_audit(
         False, "--show-all", help="Do not truncate the per-table issue list"
     ),
     metrics: bool = typer.Option(
-        False, "--metrics",
+        False,
+        "--metrics",
         help="Profile the sampled columns: row count, null rate, and "
-             "(numeric) min/max/mean/p50/p95/p99, or (categorical) distinct "
-             "+ top-3 values. Stats are sample estimates, not population.",
+        "(numeric) min/max/mean/p50/p95/p99, or (categorical) distinct "
+        "+ top-3 values. Stats are sample estimates, not population.",
     ),
 ):
     """Sample rows and reconstruct each through `model_for_columns`.

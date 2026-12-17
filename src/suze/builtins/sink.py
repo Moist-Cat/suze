@@ -139,30 +139,6 @@ class CSVSink(Sink):
         return data
 
 
-class ParquetSink(Sink):
-    """Write list[dict] as Parquet via polars (optional dependency)."""
-
-    def __init__(self, path: Path | str, *, append: bool = False):
-        self.path = Path(path)
-        self.append = append
-
-    async def write(self, data, *, request=None):
-        try:
-            import polars as pl
-        except ImportError as e:
-            raise RuntimeError("ParquetSink requires `polars`") from e
-
-        def _do():
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            df = pl.DataFrame(data)
-            if self.append and self.path.exists():
-                df = pl.concat([pl.read_parquet(self.path), df])
-            df.write_parquet(self.path)
-
-        await asyncio.to_thread(_do)
-        return data
-
-
 class MultiSink(Sink):
     """Fan out one write to several sinks in parallel."""
 

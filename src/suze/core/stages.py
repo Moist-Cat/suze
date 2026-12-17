@@ -5,8 +5,11 @@ construction time, so a typo like {"load": {"stratgy": "json"}} fails
 immediately instead of silently falling back to the default strategy.
 """
 
-from typing import Any, Optional, Literal, Callable, Union
+from typing import Any, Optional, Literal, Callable, Union, Annotated, Optional
+from typing_extensions import TypedDict
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import TypeAdapter, AfterValidator
 
 
 class StageConfig(BaseModel):
@@ -24,12 +27,10 @@ class SearchConfig(StageConfig):
     pass
 
 
-class ValidateParams(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
-    model: Optional[Any] = None  # pydantic row model
-    pand_schema: Optional[Any] = None  # pandera DataFrameSchema
-    on_error: Literal["raise", "drop", "collect"] = "raise"
-
+class ValidateParams(TypedDict, total=False):
+    model: Optional[Any]
+    on_error: Literal["raise", "drop", "collect"]
+_VALIDATE_PARAMS_ADAPTER = TypeAdapter(ValidateParams)
 
 class ValidateConfig(StageConfig):
     parameters: ValidateParams = Field(default_factory=ValidateParams)

@@ -40,13 +40,21 @@ class SatelliteSink:
       - rows are typed by the satellite's `model`
     """
 
-    def __init__(self, warehouse, spec: "SatelliteSpec"):
+    def __init__(
+        self, warehouse, spec: "SatelliteSpec", sort_fields=None, ignore_fields=None
+    ):
         self.warehouse = warehouse
         self.spec = spec
 
         self._health_checked = False
 
-    async def write(self, data, *, request=None):
+        self.sort_fields = sort_fields or []
+        import json
+
+        self.sort_fields.append(("warnings", lambda i: i["code"]))
+        self.ignore_fields = ignore_fields or []
+
+    async def write(self, data, *, request=None, **kwargs):
         if not isinstance(data, list):
             data = [data]
         if not data:
@@ -74,8 +82,18 @@ class SatelliteSink:
                 changed.append(r)
                 continue
 
-            new = self.spec.model(**self.warehouse.strip_metadata(r))
-            old = self.spec.model(**self.warehouse.strip_metadata(current.get(eid)))
+            d_new = self.warehouse.strip_metadata(r)
+            d_old = self.warehouse.strip_metadata(current.get(eid))
+            # sort before deleting
+            for field, key in self.sort_fields:
+                d_new[field].sort(key=key)
+                d_old[field].sort(key=key)
+            for field in self.ignore_fields:
+                del d_new[field]
+                del d_old[field]
+
+            new = self.spec.model(**d_new)
+            old = self.spec.model(**d_old)
 
             if new != old:
                 diff = diff_models(old, new)

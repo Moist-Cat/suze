@@ -1,6 +1,10 @@
-import sqlalchemy as sa
 from datetime import datetime, timezone
 from typing import Sequence
+
+try:
+    import sqlalchemy as sa
+except ImportError:
+    sa = None
 
 from suze.meta.log import get_logger
 
@@ -20,13 +24,15 @@ class PostgresWarehouse:
     ID_TYPE = "TEXT"
     MAX_PARAMS = _MAX_PARAMS
 
+    def __init__(self, uri: str):
+        if sa is None:
+            raise ImportError("pip install sqlalchemy # for suze.warehouse.PostgresWarehouse")
+        self.engine = sa.create_engine(uri, future=True)
+
     @staticmethod
     def _chunk(seq, size):
         for i in range(0, len(seq), size):
             yield seq[i : i + size]
-
-    def __init__(self, uri: str):
-        self.engine = sa.create_engine(uri, future=True)
 
     def add_metadata(self, columns: dict):
         columns = dict(columns)
@@ -41,6 +47,7 @@ class PostgresWarehouse:
     def strip_metadata(self, row: dict | None):
         """
         Drop extra columns and reset index.
+        Also removes private fields.
         """
         if row is None:
             return row

@@ -29,7 +29,6 @@ import time
 import functools
 import logging
 import traceback
-import uuid
 import inspect
 
 import aiohttp
@@ -37,7 +36,7 @@ from opentelemetry import trace, metrics
 from opentelemetry.trace import StatusCode, NoOpTracerProvider
 from opentelemetry.metrics import Counter, Histogram, ObservableGauge, NoOpMeterProvider
 
-from suze.core.cache import CacheBackend, FileCache, MemCache, NoCache
+from suze.core.cache import CacheBackend, FileCache, NoCache
 from suze.builtins.search import (
     binary_search,
     linear_search,
@@ -103,6 +102,7 @@ class DataSource(ABC):
 
     # nothing is cached by default
     cache = NoCache()
+    _source_counter: ClassVar[int] = 0
 
     def __new__(cls, *args, **kwargs):
         instance = super().__new__(cls)
@@ -131,7 +131,14 @@ class DataSource(ABC):
 
         """
 
-        source_id = source_id or str(uuid.uuid4())
+        if not source_id:
+            cls = type(self)
+            if "_source_counter" not in cls.__dict__:
+                cls._source_counter = 0
+            n = cls._source_counter
+            cls._source_counter += 1
+            source_id = f"{cls.__name__}{n}"
+
         name: str
         if instance_name.separator in source_id:
             name = source_id.split(instance_name.separator)[-1]
@@ -142,8 +149,12 @@ class DataSource(ABC):
         if cache is not None:
             self.cache = cache
         # only one instance requesting data at the time
-        self.rate_limiter = rate_limiter or asyncio.Semaphore(1)
+        if rate_limiter is None:
+            self.rate_limiter = asyncio.Semaphore(1)
+        else:
+            self.rate_limiter = rate_limiter
         self.lock = asyncio.Lock()
+        self._inflight: Dict[int, asyncio.Future] = {}
 
         # load from external source
         # filter (might change dimension size)
@@ -189,7 +200,7 @@ class DataSource(ABC):
         self._init_metrics()
 
         # Log initialization with telemetry context
-        self.logger.info(
+        self.logger.debug(
             f"Initialized data source: {source_id}",
             extra={
                 "datasource_id": source_id,
@@ -454,15 +465,7 @@ class DataSource(ABC):
         elif request is None:
             request = DataRequest(stages={})
 
-        # Bind and validate — order, strategies, params, type chain
-        if request.source is None:
-            request.source = self
-        elif request.source is not self:
-            raise ValueError(
-                f"Request bound to {request.source.source_id}, "
-                f"called on {self.source_id}"
-            )
-        request.validate()
+        request.bind(self)
 
         obs = get_observer()
         if obs is not None:
@@ -476,13 +479,7 @@ class DataSource(ABC):
         fetch_start = time.time()
         self.metrics["requests_total"] += 1
 
-        cache_key: int
-        if request.cache_key is None and isinstance(self.cache, MemCache):
-            # safe cache for MemCache as request ids are unique
-            # and MemCache is wiped between runs
-            cache_key = request_id
-        else:
-            cache_key = hash(request)
+        cache_key = hash(request)
 
         log_context = {
             "datasource_id": self.source_id,
@@ -509,6 +506,69 @@ class DataSource(ABC):
                     )
                 return cached
 
+        # ---- singleflight: deduplicate in-flight work for this key ----
+        # This is what makes `gather`/`TaskGroup` safe: when the same logical
+        # request appears on multiple DAG branches, exactly one pipeline runs
+        # and the rest await its result. The cache check above is a fast path;
+        # this is the actual correctness guarantee.
+        async with self.lock:
+            fut = self._inflight.get(cache_key)
+            is_leader = fut is None
+            if is_leader:
+                fut = asyncio.get_running_loop().create_future()
+                self._inflight[cache_key] = fut
+                # Consume exception to suppress "Future exception was never
+                # retrieved" if every waiter ends up cancelled.
+                fut.add_done_callback(lambda f: f.cancelled() or f.exception())
+
+        if not is_leader:
+            result = await fut
+            if obs is not None:
+                obs.cache_hit(request, result)   # effectively a dedup hit
+            if request.enable_telemetry:
+                self._record_metric(
+                    "total_execution_time_histogram",
+                    time.time() - fetch_start,
+                    {"status": "cache_hit", "request.id": request_id},
+                )
+            return result
+
+        try:
+            result = await self._do_fetch(request, cache_key, fetch_start, obs)
+            if not fut.done():
+                fut.set_result(result)
+            return result
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            raise
+        except BaseException as e:
+            if not fut.done():
+                fut.set_exception(e)
+            raise
+        finally:
+            async with self.lock:
+                self._inflight.pop(cache_key, None)
+
+    async def _do_fetch(
+        self,
+        request: DataRequest,
+        cache_key: int,
+        fetch_start: float,
+        obs,
+    ) -> Any:
+        """Leader path: span tree + dependency resolution + pipeline."""
+        request_id = request.request_id
+        log_context = {
+            "datasource_id": self.source_id,
+            "cache_key": cache_key,
+            "request_id": request_id,
+            "parameters": {
+                k: v for k, v in request.stages.items()
+                if k not in {"password", "api_key"}
+            },
+        }
+
         # Start parent span BEFORE dependency resolution so that
         # each dependency's `datasource.fetch` span nests under this one,
         # making the DAG visible in the trace tree.
@@ -527,25 +587,31 @@ class DataSource(ABC):
 
             # Fetch dependencies after checking our own cache
             # to avoid unecessary loads
-            dependencies = {}
+            #
+            # ---- dependencies: concurrent via TaskGroup ----
+            # Contextvars propagate into each task, so each dep's
+            # `datasource.fetch` span nests under the parent span above.
+            dependencies: dict = {}
             dep_resolution_time = 0.0
             if request.dependency_requirements:
                 dep_resolution_start = time.time()
+                tasks = []
+                async with asyncio.TaskGroup() as tg:
+                    for dep_req in request.dependency_requirements:
+                        tasks.append(tg.create_task(dep_req.fetch()))
 
-                for dep_req in request.dependency_requirements:
+                for dep_req, task in zip(request.dependency_requirements, tasks):
                     rid = dep_req.request_id
-                    data = await dep_req.fetch()
                     if rid in dependencies:
                         self.logger.warning(
                             f"Duplicate request {rid} on {self.source_id}",
                             extra={"datasource_id": self.source_id, "request_id": rid},
                         )
                         rid = rid + "_"
-                    dependencies[rid] = data
+                    dependencies[rid] = task.result()
 
                 dep_resolution_time = time.time() - dep_resolution_start
                 self.metrics["dependency_resolution_time"] += dep_resolution_time
-
                 if request.enable_telemetry:
                     self._record_metric(
                         "dependency_resolution_histogram",
@@ -556,155 +622,155 @@ class DataSource(ABC):
                         },
                     )
 
-        rate_limit_start = time.time()
+            rate_limit_start = time.time()
 
-        # Fetch from source with rate limiting
-        async with self.rate_limiter:
-            # Start time after deps have been resolved
-            # And we are not blocked by the rate limiter
-            # To measure our performance in isolation
-            rate_limit_wait = time.time() - rate_limit_start
-            self.metrics["rate_limit_wait_time"] += rate_limit_wait
+            # Fetch from source with rate limiting
+            async with self.rate_limiter:
+                # Start time after deps have been resolved
+                # And we are not blocked by the rate limiter
+                # To measure our performance in isolation
+                rate_limit_wait = time.time() - rate_limit_start
+                self.metrics["rate_limit_wait_time"] += rate_limit_wait
 
-            if request.enable_telemetry:
-                self._record_metric("rate_limit_wait_histogram", rate_limit_wait, {})
+                if request.enable_telemetry:
+                    self._record_metric("rate_limit_wait_histogram", rate_limit_wait, {})
 
-            execution_start = time.time()
-            stage_name = None
-            if obs is not None:
-                obs.node_started(request)
+                execution_start = time.time()
+                stage_name = None
+                if obs is not None:
+                    obs.node_started(request)
 
-            try:
-                self.logger.info(
-                    "FETCH: %s, %s",
-                    self.source_id,
-                    request.request_id,
-                    extra=log_context,
-                )
+                try:
+                    self.logger.info(
+                        "FETCH: %s, %s",
+                        self.source_id,
+                        request.request_id,
+                        extra=log_context,
+                    )
 
-                data = None
-                for stage_name in request.stages:
-                    stage_span_instance = start_noop_span()
+                    data = None
+                    for stage_name in request.stages:
+                        stage_span_instance = start_noop_span()
+                        if request.enable_telemetry:
+                            stage_span_instance = self._tracer.start_as_current_span(
+                                f"datasource.request.stage.{stage_name}"
+                            )
+
+                        with stage_span_instance as stage_span:
+                            stage_span.set_attribute(
+                                "datasource.request.stage", stage_name
+                            )
+                            stage_span.set_attribute(
+                                "datasource.request.stage_number",
+                                list(request.stages).index(stage_name),
+                            )
+
+                            data = await self._execute_stage(
+                                stage_name, data, request, dependencies
+                            )
+                            if data is not None:
+                                try:
+                                    data_size = len(str(data))
+                                    stage_span.set_attribute("result.size", data_size)
+                                except Exception:
+                                    pass
+
+                    # Cache the result
+                    if self.cache is not None:
+                        self.cache.set(cache_key, data)
+                    else:
+                        self.logger.warning("No cache set for %s", self.source_id)
+
+                    execution_time = time.time() - execution_start
+                    total_time = time.time() - fetch_start
+
+                    self.metrics["total_execution_time"] += execution_time
+
                     if request.enable_telemetry:
-                        stage_span_instance = self._tracer.start_as_current_span(
-                            f"datasource.request.stage.{stage_name}"
-                        )
-
-                    with stage_span_instance as stage_span:
-                        stage_span.set_attribute(
-                            "datasource.request.stage", stage_name
-                        )
-                        stage_span.set_attribute(
-                            "datasource.request.stage_number",
-                            list(request.stages).index(stage_name),
-                        )
-
-                        data = await self._execute_stage(
-                            stage_name, data, request, dependencies
-                        )
-                        if data is not None:
-                            try:
-                                data_size = len(str(data))
-                                stage_span.set_attribute("result.size", data_size)
-                            except Exception:
-                                pass
-
-                # Cache the result
-                if self.cache is not None:
-                    self.cache.set(cache_key, data)
-                else:
-                    self.logger.warning("No cache set for %s", self.source_id)
-
-                execution_time = time.time() - execution_start
-                total_time = time.time() - fetch_start
-
-                self.metrics["total_execution_time"] += execution_time
-
-                if request.enable_telemetry:
-                    self._record_metric(
-                        "total_execution_time_histogram",
-                        execution_time,
-                        {
-                            "status": "success",
-                            "cache_hit": False,
-                            "request.id": request_id,
-                        },
-                    )
-
-                # final data_size not stage data_size
-                data_size = len(str(data)) if data else 0
-
-                if request.enable_telemetry:
-                    self._record_metric(
-                        "total_result_size_bytes",
-                        data.__sizeof__(),
-                        {"request.id": request_id},
-                    )
-
-                    if hasattr(data, "__len__"):
                         self._record_metric(
-                            "total_result_count",
-                            len(data),
+                            "total_execution_time_histogram",
+                            execution_time,
+                            {
+                                "status": "success",
+                                "cache_hit": False,
+                                "request.id": request_id,
+                            },
+                        )
+
+                    # final data_size not stage data_size
+                    data_size = len(str(data)) if data else 0
+
+                    if request.enable_telemetry:
+                        self._record_metric(
+                            "total_result_size_bytes",
+                            data.__sizeof__(),
                             {"request.id": request_id},
                         )
 
-                self.logger.info(
-                    f"Successfully fetched {data_size} bytes from {self.source_id} "
-                    f"in {total_time:.2f}s (execution: {execution_time:.2f}s)",
-                    extra={
-                        **log_context,
-                        "data_size": data_size,
-                        "total_time": total_time,
-                        "execution_time": execution_time,
-                        "cache_hit": False,
-                        "num_stages": len(self.stages),
-                        "dependency_resolution_time": (
-                            dep_resolution_time
-                            if "dep_resolution_time" in locals()
-                            else 0
-                        ),
-                        "rate_limit_wait": rate_limit_wait,
-                    },
-                )
+                        if hasattr(data, "__len__"):
+                            self._record_metric(
+                                "total_result_count",
+                                len(data),
+                                {"request.id": request_id},
+                            )
 
-                if obs is not None:
-                    obs.node_completed(request, data)
+                    self.logger.info(
+                        f"Successfully fetched {data_size} bytes from {self.source_id} "
+                        f"in {total_time:.2f}s (execution: {execution_time:.2f}s)",
+                        extra={
+                            **log_context,
+                            "data_size": data_size,
+                            "total_time": total_time,
+                            "execution_time": execution_time,
+                            "cache_hit": False,
+                            "num_stages": len(self.stages),
+                            "dependency_resolution_time": (
+                                dep_resolution_time
+                                if "dep_resolution_time" in locals()
+                                else 0
+                            ),
+                            "rate_limit_wait": rate_limit_wait,
+                        },
+                    )
 
-                self.logger.info("END %s, %s", self.source_id, request_id)
-                return data
+                    if obs is not None:
+                        obs.node_completed(request, data)
 
-            except Exception as e:
-                self.metrics["requests_failed"] += 1
-                execution_time = time.time() - execution_start
-                total_time = time.time() - fetch_start
+                    self.logger.info("END %s, %s", self.source_id, request_id)
+                    return data
 
-                self._record_metric(
-                    "requests_failed_counter",
-                    1,
-                    {"error.type": e.__class__.__name__},
-                )
-                self._record_metric(
-                    "total_execution_time_histogram",
-                    execution_time,
-                    {"status": "error", "error.type": e.__class__.__name__},
-                )
+                except Exception as e:
+                    self.metrics["requests_failed"] += 1
+                    execution_time = time.time() - execution_start
+                    total_time = time.time() - fetch_start
 
-                self.logger.error(
-                    f"Data fetch for {self.source_id} failed after {total_time:.2f}s: '{str(e)}' at {stage_name}",
-                    extra={
-                        **log_context,
-                        "total_time": total_time,
-                        "execution_time": execution_time,
-                        "stage_name": stage_name,
-                        "error": str(e),
-                        "error_type": e.__class__.__name__,
-                        "stack_trace": (traceback.format_exc()),
-                    },
-                    exc_info=True,
-                )
-                if obs is not None:
-                    obs.node_failed(request, e)
-                raise
+                    self._record_metric(
+                        "requests_failed_counter",
+                        1,
+                        {"error.type": e.__class__.__name__},
+                    )
+                    self._record_metric(
+                        "total_execution_time_histogram",
+                        execution_time,
+                        {"status": "error", "error.type": e.__class__.__name__},
+                    )
+
+                    self.logger.error(
+                        f"Data fetch for {self.source_id} failed after {total_time:.2f}s: '{str(e)}' at {stage_name}",
+                        extra={
+                            **log_context,
+                            "total_time": total_time,
+                            "execution_time": execution_time,
+                            "stage_name": stage_name,
+                            "error": str(e),
+                            "error_type": e.__class__.__name__,
+                            "stack_trace": (traceback.format_exc()),
+                        },
+                        exc_info=True,
+                    )
+                    if obs is not None:
+                        obs.node_failed(request, e)
+                    raise
 
 
 class Multiplexer(DataSource):
@@ -856,9 +922,10 @@ class WebDataSource(DataSource):
         self,
         source_id: str = None,
         cache: Optional[CacheBackend] = None,
-        rate_limiter=WindowRateLimiter(1 / 5),
+        rate_limiter=None,
         base_headers: Dict = None,
         cookies: Dict = None,
+        lazy_session = None,
         **kwargs,
     ):
         """Initialize a WebDataSource.
@@ -876,10 +943,13 @@ class WebDataSource(DataSource):
             The default rate limiter allows 1 request
             every 5 seconds. Adjust based on API rate limits.
         """
+        if rate_limiter is None:
+            rate_limiter = WindowRateLimiter(1 / 5)   # per-instance
         super().__init__(source_id, cache, rate_limiter, **kwargs)
         self.base_headers = base_headers or {}
         self.cookies = cookies or {}
 
+        self.lazy_session = lazy_session
         self._session = None
         self._session_lock = asyncio.Lock()
 
@@ -887,7 +957,7 @@ class WebDataSource(DataSource):
 
         self.regs["search"].register("default", html_search)
 
-        self.logger.info(f"Web data source configured with rate limit: {rate_limiter}")
+        self.logger.debug(f"Web data source configured with rate limit: {rate_limiter}")
 
     async def _ensure_session(self):
         """Ensure session exists (async version).
@@ -903,13 +973,17 @@ class WebDataSource(DataSource):
             connection overhead.
         """
         async with self._session_lock:
-            if self._session is None:
+            if self._session is None and self.lazy_session is None:
                 self._session = aiohttp.ClientSession(
                     headers=self.base_headers,
                     timeout=aiohttp.ClientTimeout(total=30),
                     cookies=self.cookies,
                 )
                 self.logger.debug("Created new async HTTP session")
+            elif self._session is None and self.lazy_session is not None:
+                self._session = self.lazy_session()
+                self.logger.debug("Created new async HTTP session (custom)")
+
         return self._session
 
     async def get_load_params(self, params, dependencies):
