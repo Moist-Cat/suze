@@ -124,10 +124,6 @@ class CacheBackend(ABC):
         start_time = time.time()
 
         with self._lock:
-            metadata = self._load_metadata()
-            self.access_count = metadata.get("access", {})
-            self.key_ttl = metadata.get("ttl", {})
-
             if key not in self:
                 self.logger.debug("Cache MISS (%s)", key)
                 self._record_operation("misses", key, time.time() - start_time)
@@ -152,7 +148,10 @@ class CacheBackend(ABC):
 
             return self._get(key)
 
-    def set(self, key: int, value: Any, ttl: Optional[float] = None):
+    def set(self, key: int, value: Any, ttl: float = None):
+        if ttl is not None and ttl <= 0:
+            self.logger.warning("Negative ttl (%s)", key)
+            return None
         start_time = time.time()
 
         with self._lock:
@@ -161,6 +160,7 @@ class CacheBackend(ABC):
 
             if self.total_size >= self.max_size_bytes:
                 self.evict()
+            self.expire(key)
             if key in self:
                 self.logger.warning("Double SET detected (%s)", key)
                 return None
@@ -342,7 +342,7 @@ class FileCache(CacheBackend):
         except (pickle.PickleError, OSError, FileNotFoundError) as e:
             self.logger.warning(f"Cache corruption detected for {key}: {e}")
             self._record_operation("corruption", key, attributes={"error": str(e)})
-            self._delete_key(key)
+            self._delete(key)
             return None
 
     def _set(self, key: int, value: Any):
@@ -482,7 +482,9 @@ class NoCache(CacheBackend):
         enable_telemetry: bool = False,
     ):
         super().__init__(
-            default_ttl=float("inf"), max_size_bytes=float("inf"), enable_telemetry=enable_telemetry
+            default_ttl=float("inf"),
+            max_size_bytes=float("inf"),
+            enable_telemetry=enable_telemetry,
         )
 
     def exists(self, key: int) -> bool:

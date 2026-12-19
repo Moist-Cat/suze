@@ -29,9 +29,18 @@ try:
 except ImportError:
     import tomli as tomllib  # type: ignore
 
-from suze.management.manage import PipelineManager, PipelineStatus
+from suze.management.manage import PipelineManager
 from suze.management.scheduler import Scheduler, Trigger
-from suze.management.protocol import encode, decode, new_envelope, PROTOCOL_VERSION
+from suze.management.protocol import (
+    encode,
+    decode,
+    new_envelope,
+    PROTOCOL_VERSION,
+    REPORT_VERSION,
+    PIPELINE_FIELDS,
+    COORDINATOR_FIELDS,
+    Coordinator,
+)
 from suze.management.client import default_socket
 from suze.core.request import DataRequest
 from suze.meta.log import get_logger
@@ -44,11 +53,17 @@ logger = get_logger("daemon")
 
 
 @dataclass
+class CoordinatorConfig:
+    backend: object = Scheduler
+    config: dict = field(default_factory=dict)
+
+
+@dataclass
 class DaemonConfig:
     socket: Path
     pidfile: Path
     socket_mode: int
-    credits: int
+    coordinator_config: CoordinatorConfig
     max_retained_pipelines: int
     report_interval: int
     pipelines: List["PipelineEntry"]
@@ -56,28 +71,30 @@ class DaemonConfig:
 
 @dataclass
 class PipelineEntry:
-    id: str
-    factory: Callable[[], DataRequest]
-    trigger: Trigger
-    interval: Optional[float] = None
-    cron: Optional[str] = None
-    ttl_threshold: float = 60.0
-    cost: int = 1
-    timeout_seconds: Optional[float] = None
-    max_wait: Optional[float] = None
+    request: DataRequest
+    config: dict
 
 
-def _resolve_factory(spec: str) -> Callable[[], DataRequest]:
+def _resolve(spec: str, cls):
     if ":" not in spec:
         raise ValueError(f"factory {spec!r} must be 'module:callable'")
-    mod_name, fn_name = spec.split(":", 1)
+    mod_name, name = spec.split(":", 1)
     import importlib
 
     mod = importlib.import_module(mod_name)
-    fn = getattr(mod, fn_name)
-    if not callable(fn):
-        raise TypeError(f"{spec} is not callable")
-    return fn
+    obj = getattr(mod, name)
+    if not isinstance(obj, cls):
+        raise TypeError(
+            f"{request!r} should be a {cls.__name__}, " f"got {type(request).__name__}"
+        )
+    return obj
+
+def _resolve_entry(spec: str) -> DataRequest:
+    return _resolve(spec, DataRequest)
+
+
+def _resolve_backend(spec):
+    return _resolve(spec, Coordinator)
 
 
 def load_config(paths: List[Path]) -> DaemonConfig:
@@ -93,6 +110,10 @@ def load_config(paths: List[Path]) -> DaemonConfig:
                 merged[key] = {**merged.get(key, {}), **val}
 
     daemon = merged.get("daemon", {})
+    coordinator = merged.get("coordinator", {})
+    spec = coordinator.pop("backend", "suze.management.scheduler:Scheduler")
+    scheduler_backend = _resolve_backend(spec)
+
     socket_path = Path(daemon.get("socket", default_socket()))
     pidfile = Path(
         os.environ.get("SUZE_PIDFILE", daemon.get("pidfile", str(socket_path) + ".pid"))
@@ -106,20 +127,13 @@ def load_config(paths: List[Path]) -> DaemonConfig:
                 import croniter  # noqa: F401
             except ImportError:
                 raise RuntimeError(
-                    f"pipeline {raw['id']} uses cron but `croniter` is not installed"
+                    f"pipeline {raw['entry']} uses cron but `croniter` is not installed"
                 )
-        factory = _resolve_factory(raw["factory"])
+        entry = _resolve_entry(raw.pop("entry"))
         entries.append(
             PipelineEntry(
-                id=factory().request_id,
-                factory=factory,
-                trigger=trigger,
-                interval=raw.get("interval"),
-                cron=raw.get("cron"),
-                ttl_threshold=float(raw.get("ttl_threshold", 60.0)),
-                cost=int(raw.get("cost", 1)),
-                timeout_seconds=raw.get("timeout_seconds"),
-                max_wait=raw.get("max_wait"),
+                request=entry,
+                config=raw,
             )
         )
 
@@ -127,7 +141,7 @@ def load_config(paths: List[Path]) -> DaemonConfig:
         socket=socket_path,
         pidfile=pidfile,
         socket_mode=int(daemon.get("socket_mode", "0600"), 8),
-        credits=int(daemon.get("credits", 4)),
+        coordinator_config=CoordinatorConfig(scheduler_backend, coordinator),
         max_retained_pipelines=int(daemon.get("max_retained_pipelines", 100)),
         report_interval=int(daemon.get("report_interval", 0)),
         pipelines=entries,
@@ -192,13 +206,15 @@ class Daemon:
     def __init__(self, cfg: DaemonConfig):
         self.cfg = cfg
         self.manager = PipelineManager()
-        self.scheduler = Scheduler(self.manager, total_credits=cfg.credits)
+        scheduler = cfg.coordinator_config.backend
+        scheduler_config = cfg.coordinator_config.config
+        self.coordinator = scheduler(self.manager, **scheduler_config)
+        self._coordinator_name = scheduler.__name__
         self.stop_event = asyncio.Event()
         self._server: Optional[asyncio.AbstractServer] = None
         self._pidfile = PidFile(cfg.pidfile)
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._report_task: Optional[asyncio.Task] = None
-        self._entry_by_id: Dict[str, PipelineEntry] = {}
 
     # ----- lifecycle -----
 
@@ -207,15 +223,14 @@ class Daemon:
         try:
             self._install_signal_handlers()
             await self._start_socket()
-            self._register_pipelines()
-            await self.scheduler.start()
+            await self.coordinator.start()
+            await self._register_pipelines()
             self._start_heartbeat()
             self._start_report_loop()
             _sd_notify("READY=1")
             logger.info(
-                "suze daemon ready: %d pipelines, %d credits, socket=%s",
+                "suze daemon ready: %d pipelines, socket=%s",
                 len(self.cfg.pipelines),
-                self.cfg.credits,
                 self.cfg.socket,
             )
             await self.stop_event.wait()
@@ -229,14 +244,7 @@ class Daemon:
             self._report_task.cancel()
         if self._heartbeat_task:
             self._heartbeat_task.cancel()
-        await self.scheduler.stop()
-        # Cancel still-running pipelines
-        for pid, task in list(self.scheduler._active.items()):
-            if not task.done():
-                try:
-                    await self.manager.cancel_pipeline(pid, "daemon shutdown")
-                except Exception as e:
-                    logger.warning("cancel %s failed: %s", pid, e)
+        await self.coordinator.stop()  # cancels active pipelines via manager
         if self._server:
             self._server.close()
             await self._server.wait_closed()
@@ -351,19 +359,27 @@ class Daemon:
     async def _cmd_list(self) -> dict:
         return {
             "pipelines": self._pipeline_summaries(),
-            "scheduler": self._scheduler_summaries(),
-            "credits": {
-                "total": self.scheduler.pool.total,
-                "available": self.scheduler.pool.available,
+            "coordinator": self.coordinator.summaries(),
+            "backend": {
+                "name": self._coordinator_name,
+                "data": self.coordinator.report(),
             },
         }
 
     async def _cmd_status(self, pipeline_id: str) -> dict:
+        out = {}
         if pipeline_id in self.manager.pipelines:
-            return self.manager.get_pipeline_status(pipeline_id)
-        if pipeline_id in self._entry_by_id:
-            return self._scheduler_summaries()[pipeline_id]
-        raise KeyError(f"no pipeline or entry: {pipeline_id}")
+            full = self.manager.get_pipeline_status(pipeline_id)
+            out["pipeline"] = {k: full[k] for k in PIPELINE_FIELDS if k in full}
+        summary = self.coordinator.summaries().get(pipeline_id)
+        if summary is not None:
+            out["coordinator"] = {
+                k: summary[k] for k in COORDINATOR_FIELDS if k in summary
+            }
+            out["backend"] = self.coordinator.entry_report(pipeline_id)
+        if not out:
+            raise KeyError(f"no pipeline or coordinator entry: {pipeline_id}")
+        return out
 
     async def _cmd_view(self, pipeline_id: str, format: str = "mermaid") -> dict:
         state = self.manager.pipelines.get(pipeline_id)
@@ -388,21 +404,18 @@ class Daemon:
         return {"cancelled": pipeline_id}
 
     async def _cmd_trigger(self, pipeline_id: str) -> dict:
-        entry = self._entry_by_id.get(pipeline_id)
-        if entry is None:
-            raise KeyError(f"no scheduler entry: {pipeline_id}")
-        await self._run_entry(entry, manual=True)
+        await self.coordinator.request_run(pipeline_id)
         return {
             "triggered": pipeline_id,
-            "status": entry.id and self._scheduler_summaries()[pipeline_id],
+            "status": self.coordinator.summaries()[pipeline_id],
         }
 
     async def _cmd_enable(self, pipeline_id: str) -> dict:
-        self.scheduler._entries[pipeline_id].enabled = True
+        self.coordinator.set_enabled(pipeline_id, True)
         return {"enabled": pipeline_id}
 
     async def _cmd_disable(self, pipeline_id: str) -> dict:
-        self.scheduler._entries[pipeline_id].enabled = False
+        self.coordinator.set_enabled(pipeline_id, False)
         return {"disabled": pipeline_id}
 
     async def _cmd_report(self) -> dict:
@@ -414,101 +427,39 @@ class Daemon:
 
     # ----- scheduler integration -----
 
-    def _register_pipelines(self) -> None:
+    async def _register_pipelines(self) -> None:
         for entry in self.cfg.pipelines:
-            self.scheduler.add(
-                pipeline_id=entry.id,
-                factory=entry.factory,
-                trigger=entry.trigger,
-                interval=entry.interval,
-                cron=entry.cron,
-                ttl_threshold=entry.ttl_threshold,
-                cost=entry.cost,
+            pipeline_id = self.manager.register_pipeline(entry.request)
+            await self.coordinator.add(
+                pipeline_id=pipeline_id,
+                **entry.config,
             )
-            self._entry_by_id[entry.id] = entry
-        # Hook per-entry timeouts by wrapping the scheduler's dispatch.
-        orig_dispatch = self.scheduler._dispatch
-
-        async def dispatch(entry):
-            timeout = self._entry_by_id[entry.pipeline_id].timeout_seconds
-            if timeout is None:
-                return await orig_dispatch(entry)
-            try:
-                await asyncio.wait_for(orig_dispatch(entry), timeout=timeout)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "pipeline %s exceeded %ss; cancelling", entry.pipeline_id, timeout
-                )
-                await self.manager.cancel_pipeline(
-                    entry.pipeline_id, f"timeout {timeout}s"
-                )
-                self.scheduler._reschedule(entry, ran=False)
-
-        self.scheduler._dispatch = dispatch
-
-    async def _run_entry(self, entry: PipelineEntry, manual: bool = False) -> None:
-        # Used by `trigger`; the scheduler uses its own dispatch path.
-        acquired = await self.scheduler.pool.acquire(entry.cost)
-        try:
-            request = entry.factory()
-            if not isinstance(request, DataRequest):
-                raise TypeError(
-                    f"factory for {entry.id} returned {type(request).__name__}"
-                )
-            pid = self.manager.register_pipeline(request, name=entry.id)
-            await self.manager.start_pipeline(pid)
-        finally:
-            await self.scheduler.pool.release(acquired)
 
     # ----- reporting -----
-
     def _pipeline_summaries(self) -> dict:
         out = {}
         for pid, state in self.manager.pipelines.items():
-            out[pid] = {
-                "status": state.status.value,
-                "started_at": (
-                    state.started_at.isoformat() if state.started_at else None
-                ),
-                "completed_at": (
-                    state.completed_at.isoformat() if state.completed_at else None
-                ),
-                "total": state.total_nodes,
-                "completed": state.completed_nodes,
-                "failed": state.failed_nodes,
-                "cancelled": state.cancelled_nodes,
-                "error": state.error,
-            }
-        return out
-
-    def _scheduler_summaries(self) -> dict:
-        out = {}
-        for pid, entry in self.scheduler._entries.items():
-            out[pid] = {
-                "trigger": entry.trigger.value,
-                "enabled": entry.enabled,
-                "cost": entry.cost,
-                "next_check": entry.next_check,
-                "last_run": entry.last_run,
-                "last_status": entry.last_status,
-                "interval": entry.interval,
-                "cron": entry.cron_expr,
-                "ttl_threshold": entry.ttl_threshold,
-            }
+            # status dict is already canonical; project to the wire fields
+            full = state.to_dict()
+            out[pid] = {k: full[k] for k in PIPELINE_FIELDS}
         return out
 
     def _build_report(self) -> dict:
+        coord = self.coordinator.summaries()
         return {
+            "version": REPORT_VERSION,
             "timestamp": datetime.now().isoformat(),
             "pid": os.getpid(),
             "uptime": time.time() - self._start_time,
-            "credits": {
-                "total": self.scheduler.pool.total,
-                "available": self.scheduler.pool.available,
-                "active": list(self.scheduler._active.keys()),
-            },
             "pipelines": self._pipeline_summaries(),
-            "scheduler": self._scheduler_summaries(),
+            "coordinator": {
+                pid: {k: s[k] for k in COORDINATOR_FIELDS if k in s}
+                for pid, s in coord.items()
+            },
+            "backend": {
+                "name": self._coordinator_name,
+                "data": self.coordinator.report(),  # opaque
+            },
         }
 
     def _dump_report(self, reason: str) -> None:

@@ -1,20 +1,71 @@
-[build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "suze"
 version = "0.1.0"
-description = "ETL pipeline generator"
-authors = [{name = "Your Name", email = "your.email@example.com"}]
+description = "All-in-one data orchestrator. Build I/O bound pipelines that are safe to run twice."
 readme = "README.md"
-requires-python = ">=3.6"
-dependencies = [
-	"aiohttp",
-    "bs4",
-    "opentelemetry-distro",
-    "opentelemetry-exporter-otlp"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Suze Contributors", email = "contributors@suze.example.com"}
 ]
+maintainers = [
+    {name = "Suze Maintainers", email = "maintainers@suze.example.com"}
+]
+keywords = [
+    "etl",
+    "pipeline",
+    "data",
+    "orchestration",
+    "async",
+    "web-scraping",
+    "data-processing"
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Distributed Computing",
+    "Topic :: Internet :: WWW/HTTP",
+    "Typing :: Typed",
+]
+dependencies = [
+    "opentelemetry-api",
+    "opentelemetry-sdk",
+    "opentelemetry-exporter-otlp-proto-grpc",
+    "pydantic",
+    "typer",
+]
+
+[project.optional-dependencies]
+schedulers = [
+    "temporalio",
+    "croniter",
+]
+warehouse = [
+    "sqlalchemy",
+    "psycopg",
+]
+test = [
+    "pytest",
+    "pytest-asyncio",
+    "hypothesis",
+]
+
+
+[project.urls]
+Homepage = "https://github.com/suze/suze"
+Repository = "https://github.com/suze/suze"
+Documentation = "https://suze.readthedocs.io"
+Changelog = "https://github.com/suze/suze/blob/main/CHANGELOG.md"
+Issues = "https://github.com/suze/suze/issues"
+Discussions = "https://github.com/suze/suze/discussions"
+Security = "https://github.com/suze/suze/security/policy"
 
 [project.scripts]
 suze = "suze.cli:main"
@@ -22,3 +73,105 @@ suze = "suze.cli:main"
 [tool.setuptools]
 package-dir = {"" = "src"}
 packages = {find = {where = ["src"]}}
+
+[tool.setuptools.package-data]
+"*" = ["py.typed"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+indent-style = "space"
+indent-width = 4
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "N",   # pep8-naming
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "C4",  # flake8-comprehensions
+    "T20", # flake8-print
+    "SIM", # flake8-simplify
+    "ARG", # flake8-unused-arguments
+    "PTH", # flake8-use-pathlib
+    "ERA", # eradicate
+    "PL",  # pylint
+    "TRY", # tryceratops
+]
+ignore = [
+    "S101", # assert used (ok in tests)
+    "TRY003", # avoid specifying long messages outside the exception class
+]
+
+[tool.ruff.format]
+quote-style = "double"
+docstring-code-format = true
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+check_untyped_defs = true
+no_implicit_optional = true
+strict_optional = true
+show_error_codes = true
+pretty = true
+namespace_packages = true
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+module = "suze.*"
+strict = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = [
+    "--strict-markers",
+    "--strict-config",
+    "-ra",
+    "--tb=short",
+]
+markers = [
+    "slow: marks tests as slow",
+    "integration: marks tests as integration tests",
+    "unit: marks tests as unit tests",
+]
+
+[tool.coverage.run]
+source = ["src/suze"]
+omit = [
+    "*/tests/*",
+    "*/__pycache__/*",
+    "*/.venv/*",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "build", "dist"]
+skips = ["B101", "B601"] # assert_used, shell_injection (false positives in tests)
+
+[tool.pip-audit]
+desc = true
+skip = []
+
+[tool.pre-commit-hooks]
+# This section is for reference; actual hooks are in .pre-commit-config.yaml
+# See .pre-commit-config.yaml for the active configuration

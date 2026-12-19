@@ -2,7 +2,7 @@ import asyncio
 import heapq
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -11,39 +11,30 @@ try:
 except ImportError:
     croniter = None
 
-from suze.management.manage import PipelineManager, PipelineStatus
 from suze.meta.log import get_logger
+from suze.management.protocol import Trigger
+from suze.management.manage import PipelineManager
 
 logger = get_logger("scheduler")
-
-
-class Trigger(Enum):
-    TTL = "ttl"  # refresh when cache TTL is within threshold
-    INTERVAL = "interval"
-    CRON = "cron"
 
 
 @dataclass(order=True)
 class Entry:
     next_check: float  # monotonic; heap key
     pipeline_id: str = field(compare=False)
-    factory: Callable[[], Any] = field(compare=False)  # () -> DataRequest
     trigger: Trigger = field(compare=False, default=Trigger.TTL)
     interval: Optional[float] = field(compare=False, default=None)
     cron_expr: Optional[str] = field(compare=False, default=None)
     ttl_threshold: float = field(compare=False, default=60.0)
     cost: int = field(compare=False, default=1)
+    timeout_seconds: Optional[float] = field(compare=False, default=None)
     enabled: bool = field(compare=False, default=True)
     last_run: Optional[float] = field(compare=False, default=None)
     last_status: Optional[str] = field(compare=False, default=None)
 
 
 class CreditPool:
-    """Cost-weighted semaphore. `cost` slots per pipeline, `total` overall.
-
-    Pipelines with cost > total are clamped to total so a single heavy
-    pipeline can run alone but never deadlocks.
-    """
+    """Cost-weighted semaphore. `cost` slots per pipeline, `total` overall."""
 
     def __init__(self, total: int):
         self.total = total
@@ -88,54 +79,57 @@ class Scheduler:
 
     # ---------- registration ----------
 
-    def add(
+    async def add(
         self,
-        pipeline_id: str,
-        factory: Callable[[], Any],
+        pipeline_id,
         *,
         trigger: Trigger = Trigger.TTL,
         interval: Optional[float] = None,
         cron: Optional[str] = None,
         ttl_threshold: float = 60.0,
         cost: int = 1,
+        timeout_seconds: Optional[float] = None,
         first_run_at: Optional[float] = None,
-    ) -> Entry:
+    ) -> None:
         if trigger == Trigger.CRON and croniter is None:
             raise RuntimeError("cron trigger requires `croniter`")
         entry = Entry(
             next_check=first_run_at if first_run_at is not None else time.monotonic(),
             pipeline_id=pipeline_id,
-            factory=factory,
             trigger=trigger,
             interval=interval,
             cron_expr=cron,
             ttl_threshold=ttl_threshold,
             cost=cost,
+            timeout_seconds=timeout_seconds,
         )
         self._entries[pipeline_id] = entry
         heapq.heappush(self._heap, entry)
         self._wakeup.set()
-        return entry
 
-    def remove(self, pipeline_id: str):
+    async def remove(self, pipeline_id: str) -> None:
         self._entries.pop(pipeline_id, None)
-        if pipeline_id in self._active:
-            self._active[pipeline_id].cancel()
+        task = self._active.pop(pipeline_id, None)
+        if task is not None and not task.done():
+            task.cancel()
 
     # ---------- lifecycle ----------
 
-    async def start(self):
+    async def start(self) -> None:
         if self._task is not None:
             raise RuntimeError("scheduler already started")
         self._stopped = False
         self._task = asyncio.create_task(self._loop(), name="Scheduler")
 
-    async def stop(self, *, cancel_active: bool = True):
+    async def stop(self, *, cancel_active: bool = True) -> None:
         self._stopped = True
         self._wakeup.set()
         if cancel_active:
-            for task in self._active.values():
-                task.cancel()
+            for pid in list(self._active.keys()):
+                try:
+                    await self.manager.cancel_pipeline(pid, "scheduler stopped")
+                except Exception as e:
+                    logger.warning("cancel %s failed: %s", pid, e)
         if self._task is not None:
             await self._task
             self._task = None
@@ -149,7 +143,7 @@ class Scheduler:
 
     # ---------- main loop ----------
 
-    async def _loop(self):
+    async def _loop(self) -> None:
         while not self._stopped:
             if not self._heap:
                 self._wakeup.clear()
@@ -165,7 +159,6 @@ class Scheduler:
                 heapq.heappop(self._heap)
                 if not entry.enabled:
                     continue
-                # fire and forget — _dispatch does the credit-gated work
                 asyncio.create_task(self._dispatch(entry))
                 continue
 
@@ -176,39 +169,63 @@ class Scheduler:
             except asyncio.TimeoutError:
                 pass
 
-    async def _dispatch(self, entry: Entry):
-        # 1. Acquire credit (may block; that's backpressure, not failure).
+    async def _dispatch(self, entry: Entry) -> None:
         try:
-            acquired = await self.pool.acquire(entry.cost)
-        except asyncio.CancelledError:
-            raise
-        except asyncio.TimeoutError:
-            logger.warning(f"Scheduler: credit timeout for {entry.pipeline_id}")
-            self._reschedule(entry, ran=False)
-            return
+            await self._run_entry(entry)
+        except Exception as e:
+            logger.error(f"Scheduler: dispatch {entry.pipeline_id} failed: {e}")
+        finally:
+            self._reschedule(entry)
 
-        # 3. Run the pipeline.
+    async def _run_entry(self, entry: Entry) -> str:
+        """Credit-gated run. Returns terminal status string.
+
+        Timeout policy lives here (scheduler choice): on timeout, cancel the
+        pipeline via manager.cancel_pipeline. Alternatives (immediate retry,
+        remove-from-schedule) are one-line swaps.
+        """
+        acquired = await self.pool.acquire(entry.cost)
         try:
-            request = entry.factory()
-            pid = self.manager.register_pipeline(request, name=entry.pipeline_id)
-            task = self.manager.start_pipeline(pid)
+            try:
+                task = self.manager.start_pipeline(entry.pipeline_id)
+            except Exception as e:
+                entry.last_status = "failed"
+                logger.error(f"start failed for {entry.pipeline_id}: {e}")
+                return "failed"
+
             self._active[entry.pipeline_id] = task
             entry.last_run = time.time()
             try:
-                await task
-                entry.last_status = self.manager.pipelines[pid].status.value
+                if entry.timeout_seconds is not None:
+                    await asyncio.wait_for(
+                        asyncio.shield(task), timeout=entry.timeout_seconds
+                    )
+                else:
+                    await task
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"pipeline {entry.pipeline_id} exceeded {entry.timeout_seconds}s; cancelling"
+                )
+                await self.manager.cancel_pipeline(
+                    entry.pipeline_id, f"timeout {entry.timeout_seconds}s"
+                )
+                entry.last_status = "timeout"
+                return "timeout"
             except asyncio.CancelledError:
                 entry.last_status = "cancelled"
-                raise
+                return "cancelled"
             except Exception as e:
                 entry.last_status = "failed"
-                logger.error(f"Scheduler: pipeline {entry.pipeline_id} raised: {e}")
+                logger.error(f"pipeline {entry.pipeline_id} raised: {e}")
+                return "failed"
+
+            entry.last_status = self.manager.pipelines[entry.pipeline_id].status.value
+            return entry.last_status
         finally:
             self._active.pop(entry.pipeline_id, None)
             await self.pool.release(acquired)
-            self._reschedule(entry, ran=True)
 
-    def _reschedule(self, entry: Entry, *, ran: bool):
+    def _reschedule(self, entry: Entry) -> None:
         if self._stopped:
             return
         now = time.monotonic()
@@ -223,10 +240,71 @@ class Scheduler:
                 ).total_seconds()
             )
         elif entry.trigger == Trigger.INTERVAL:
-            interval = entry.interval or 60.0
-            entry.next_check = now + interval
+            entry.next_check = now + (entry.interval or 60.0)
         else:  # TTL
-            # Re-check periodically; the cache TTL is the real trigger.
             entry.next_check = now + max(entry.ttl_threshold / 2, 10.0)
         heapq.heappush(self._heap, entry)
         self._wakeup.set()
+
+    # ---------- coordinator surface ----------
+
+    async def request_run(self, pipeline_id: str) -> str:
+        entry = self._entries.get(pipeline_id)
+        if entry is None:
+            raise KeyError(f"no scheduler entry: {pipeline_id}")
+        return await self._run_entry(entry)
+
+    async def set_enabled(self, pipeline_id: str, enabled: bool) -> None:
+        entry = self._entries.get(pipeline_id)
+        if entry is None:
+            raise KeyError(f"no scheduler entry: {pipeline_id}")
+        entry.enabled = enabled
+
+    def summaries(self) -> dict[str, dict]:
+        """Canonical: only `enabled` and `last_status`. Anything else is
+        backend-specific and belongs in `report()` / `entry_report()`."""
+        return {
+            pid: {
+                "enabled": e.enabled,
+                "last_status": e.last_status,
+            }
+            for pid, e in self._entries.items()
+        }
+
+    # ---------- opaque introspection ----------
+
+    def report(self) -> dict:
+        return {
+            "credits": {
+                "total": self.pool.total,
+                "available": self.pool.available,
+            },
+            "active": list(self._active.keys()),
+            "entries": {
+                pid: {
+                    "trigger": e.trigger,
+                    "cost": e.cost,
+                    "next_check": e.next_check,
+                    "last_run": e.last_run,
+                    "interval": e.interval,
+                    "cron": e.cron_expr,
+                    "ttl_threshold": e.ttl_threshold,
+                }
+                for pid, e in self._entries.items()
+            },
+        }
+
+    def entry_report(self, pipeline_id: str) -> dict:
+        e = self._entries.get(pipeline_id)
+        if e is None:
+            return {}
+        return {
+            "trigger": e.trigger.value,
+            "cost": e.cost,
+            "next_check": e.next_check,
+            "last_run": e.last_run,
+            "interval": e.interval,
+            "cron": e.cron_expr,
+            "ttl_threshold": e.ttl_threshold,
+            "timeout_seconds": e.timeout_seconds,
+        }

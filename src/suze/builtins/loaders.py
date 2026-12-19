@@ -193,6 +193,7 @@ async def db_loader(uri: str, query: str):
 
 
 # net
+@requires("aiohttp", hint="pip install aiohttp # for suze.builtins.loader.http_loader")
 @with_retry(RetryConfig(max_attempts=10))
 async def http_loader(
     session, url, method, request_data, headers, raw=False
@@ -515,7 +516,7 @@ def merge_all(
     sources: Mapping[str, Sequence[dict]],
     *,
     on: str,
-    master: str,
+    master: str | None = None,
     how: Literal["inner", "left", "outer"] = "left",
     conflict: ConflictSpec = ConflictPolicy.AGGREGATE,
     conflict_per_field: Mapping[str, ConflictSpec] | None = None,
@@ -545,6 +546,10 @@ def merge_all(
         * For per-step strategies, call :func:`join_two` yourself inside
           ``functools.reduce`` — that is the escape hatch.
     """
+    if not sources:
+        return sources
+    if master is None:
+        master = next(iter(sources))
     if master not in sources:
         raise KeyError(
             f"Master source {master!r} not in sources: {list(sources)}"
@@ -582,64 +587,13 @@ def select(
     keys: Iterable[str],
 ) -> dict[str, list[dict]]:
     """Filter ``sources`` to the given identifiers.
-
-    Escape hatch for the old ``selector`` argument.  Returns a new dict;
-    input is not mutated.
     """
     wanted = set(keys)
     return {k: list(v) for k, v in sources.items() if k in wanted}
 
 
-def align_by_position(
-    sources: Mapping[str, Sequence[dict]],
-    *,
-    key: str,
-    require_equal_lengths: bool = True,
-) -> dict[str, list[dict]]:
-    """Synthesize ``key`` from list position where it is absent.
-
-    Escape hatch for the old ``auto_index=True`` behavior.  This is a
-    normalization step — run it *before* joining so the join itself only
-    ever sees a well-formed key column.
-
-    Args:
-        sources: Source records.
-        key: Name of the key field to fill in.
-        require_equal_lengths: If ``True`` (default, matching the old
-            ``assert``), raise if any two sources have different lengths.
-            Set ``False`` to allow ragged sources.
-
-    Returns:
-        A new mapping.  Records that already carry ``key`` are passed
-        through by reference; records that do not are shallow-copied so
-        the caller's data is not mutated.
-    """
-    lengths = {name: len(recs) for name, recs in sources.items()}
-    if require_equal_lengths and len(set(lengths.values())) > 1:
-        raise ValueError(f"Sources have mismatched lengths: {lengths}")
-
-    out: dict[str, list[dict]] = {}
-    for name, records in sources.items():
-        aligned: list[dict] = []
-        for i, rec in enumerate(records):
-            if not isinstance(rec, dict):
-                logger.debug(
-                    "align_by_position: skipping non-dict record from %s: %r",
-                    name, rec,
-                )
-                continue
-            if key in rec:
-                aligned.append(rec)
-            else:
-                new_rec = dict(rec)
-                new_rec[key] = i
-                aligned.append(new_rec)
-        out[name] = aligned
-    return out
-
-
 def flatten(
-    sources: Mapping[str, Iterable[dict]],
+    sources: Mapping[str, Iterable[Any]],
     *,
     selector: Iterable[str] | None = None,
 ) -> list[dict]:
@@ -657,17 +611,15 @@ def flatten(
         A list of records in source-iteration order.
     """
     wanted = set(selector) if selector is not None else None
-    result: list[dict] = []
+    result: list[Any] = []
     for name, records in sources.items():
         if wanted is not None and name not in wanted:
             continue
-        for rec in records:
-            if not isinstance(rec, dict):
-                logger.debug(
-                    "flatten: skipping non-dict record from %s: %r", name, rec
-                )
-                continue
+        if not isinstance(records, list):
             result.append(rec)
+        else:
+            for rec in records:
+                result.append(rec)
     return result
 
 

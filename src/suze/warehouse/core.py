@@ -1,6 +1,6 @@
 from typing import ClassVar
 from suze.quality.types import QualityWarning, Severity
-from suze.quality.checks import Check
+from suze.quality.checks import Check, Disposition
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -34,6 +34,7 @@ class CoreItem(BaseModel):
         for warn in self.warnings:
             codes.add(warn.code)
 
+        quarantine = False
         for check in type(self).__checks__:
             if not check.predicate(self):
                 warn = check.to_warning(self)
@@ -42,4 +43,8 @@ class CoreItem(BaseModel):
                 if warn.code not in codes:
                     self.warnings.append(warn)
                 codes.add(warn.code)
+                if check.disposition == Disposition.QUARANTINE:
+                    quarantine = True
+        # overrides previous value
+        self.quarantined = quarantine
         return self

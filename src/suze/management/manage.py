@@ -231,9 +231,10 @@ class PipelineManager:
     # ---------- registration ----------
 
     def register_pipeline(
-        self, tail_request: DataRequest, name: Optional[str] = None
+        self,
+        tail_request: DataRequest,
     ) -> str:
-        pipeline_id = name or tail_request.request_id
+        pipeline_id = tail_request.request_id
         node_states, execution_order = self._build_dag(tail_request)
         state = PipelineState(
             pipeline_id=pipeline_id,
@@ -491,6 +492,8 @@ class PipelineManager:
         task = self._tasks.get(pipeline_id)
         state = self.pipelines.get(pipeline_id)
         if task is None or state is None:
+            return
+        if task.done():
             return
         task.cancel()
         try:

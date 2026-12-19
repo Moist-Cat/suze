@@ -41,7 +41,11 @@ class SatelliteSink:
     """
 
     def __init__(
-        self, warehouse, spec: "SatelliteSpec", sort_fields=None, ignore_fields=None
+        self,
+        warehouse,
+        spec: "SatelliteSpec",
+        sort_fields=None,
+        ignore_fields=None,
     ):
         self.warehouse = warehouse
         self.spec = spec
@@ -49,7 +53,6 @@ class SatelliteSink:
         self._health_checked = False
 
         self.sort_fields = sort_fields or []
-        import json
 
         self.sort_fields.append(("warnings", lambda i: i["code"]))
         self.ignore_fields = ignore_fields or []
@@ -96,12 +99,12 @@ class SatelliteSink:
             old = self.spec.model(**d_old)
 
             if new != old:
-                diff = diff_models(old, new)
-                logger.info(
-                    "entity_id=%s differs. Updating...\n%s",
-                    eid,
-                    "\n".join(diff),
-                )
+                if new != old:
+                    logger.info(
+                        "entity_id=%s differs. Updating...\n%s",
+                        eid,
+                        "\n".join(diff_models(old, new)),
+                    )
                 changed.append(r)
         if not changed:
             logger.info("Warehouse is up-to-date; nothing to do")

@@ -6,9 +6,9 @@ class Disposition(str, Enum):
     KEEP       = "keep"
     QUARANTINE = "quarantine"
 
-def check(code, message, severity=Severity.ERROR, fields=()):
+def check(code, message, severity=Severity.ERROR, fields=(), disposition=Disposition.KEEP):
     def deco(fn):
-        fn.__check__ = Check(code, severity, fn, message, fields)
+        fn.__check__ = Check(code, severity, fn, message, fields, disposition)
         return fn
 
     return deco
@@ -29,6 +29,7 @@ class Check:
         self.predicate = predicate
         self.message = message
         self.fields = fields
+        self.disposition = disposition
 
     def to_warning(self, record):
         return QualityWarning(

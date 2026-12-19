@@ -139,7 +139,7 @@ _VALID_BUILDERS = ("bs4", "selectolax")
 
 
 @requires(
-    lambda p: ("selectolax",) if p.get("tree_builder") == "selectolax" else ("bs4",)
+    lambda p: ("selectolax",) if p.get("tree_builder") != "bs4" else ("bs4",)
 )
 def html_search(
     data: str | list[str],
@@ -151,7 +151,7 @@ def html_search(
     fill=True,
     parser=None,
     bs4_parser="html.parser",
-    tree_builder="bs4",
+    tree_builder="selectolax",
     **kwargs,
 ) -> list:
     """
@@ -234,7 +234,6 @@ def html_search(
                     )
 
             results.append(itemey)
-
     return results
 
 
@@ -269,7 +268,13 @@ def _tree_find_all(tree, tree_builder: str, *args, **kwargs):
 def _css_from_find_args(args, kwargs):
     """Translate bs4 find_all(*args, **kwargs) to a CSS selector, or None."""
     tag_parts: list[str] = []
-    for a in args:
+    # do not modify params
+    kwargs = kwargs.copy()
+    name = kwargs.pop("name", None)
+    extra = []
+    if name is not None:
+        extra = [name]
+    for a in list(args) + extra:
         if isinstance(a, str):
             tag_parts.append(a)
         elif isinstance(a, (list, tuple)):

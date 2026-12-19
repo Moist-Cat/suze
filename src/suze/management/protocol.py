@@ -2,9 +2,59 @@
 
 import json
 import uuid
-from typing import Any, Optional
+from typing import Any, Optional, Protocol, runtime_checkable
+from enum import Enum
+
+from suze.core.request import DataRequest
 
 PROTOCOL_VERSION = 1
+
+REPORT_VERSION = 1
+
+# Canonical per-pipeline summary. Must be derivable from
+# PipelineManager.get_pipeline_status() for any backend.
+PIPELINE_FIELDS = (
+    "status",
+    "started_at",
+    "completed_at",
+    "progress",
+    "error",
+)
+
+# Canonical per-coordinator-entry summary. Every backend must be able to
+# answer these two questions; anything richer goes in `backend.data`.
+COORDINATOR_FIELDS = ("enabled", "last_status")
+
+
+class Trigger(Enum):
+    TTL = "ttl"
+    INTERVAL = "interval"
+    CRON = "cron"
+
+
+@runtime_checkable
+class Coordinator(Protocol):
+    """Owns *when/whether* a pipeline runs. Delegates *how* to PipelineManager."""
+
+    # lifecycle
+    async def start(self) -> None: ...
+    async def stop(self) -> None: ...
+
+    # registration — `request` is handed over once; backends that can't use
+    # it (remote) may ignore it if the daemon registers independently.
+    async def add(
+        self, pipeline_id: str, request: DataRequest, **config: Any
+    ) -> None: ...
+    async def remove(self, pipeline_id: str) -> None: ...
+
+    # control
+    async def request_run(self, pipeline_id: str) -> str: ...
+    async def set_enabled(self, pipeline_id: str, enabled: bool) -> None: ...
+
+    # canonical introspection
+    def summaries(self) -> dict: ...
+    def report(self) -> dict: ...
+    def entry_report(self, pipeline_id: str) -> dict: ...
 
 
 def new_envelope(cmd: str, args: Optional[dict] = None) -> dict:

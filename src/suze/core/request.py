@@ -11,7 +11,6 @@ from typing import Any, Callable, ClassVar, Dict, List, Optional
 from suze.core.stages import StageConfig, build_stage_config
 from suze.core import mod_name
 from suze.meta.log import get_logger
-from suze.meta.deps import check_requires, check_value_requires
 
 file_name = mod_name.derive("request", "file")
 logger_name = file_name.derive("logger")
@@ -87,13 +86,14 @@ class Encoder(json.JSONEncoder):
             )
         return candidate
 
+
 @dataclass
 class DataRequest:
     source: "DataSource" = None
     request_id: Optional[str] = None
     stages: Dict[str, StageConfig] = field(default_factory=dict)
     dependency_requirements: List["DataRequest"] = field(default_factory=list)
-    cache_key: Optional[Any] = None          # normalized to int in __post_init__
+    cache_key: int | None = None
     enable_telemetry: bool = True
     _use_hash = True
 
@@ -104,7 +104,7 @@ class DataRequest:
     # Cached structural hash. Populated lazily on first __hash__ call
     # (source is often bound after construction). Never participates in
     # __eq__ / __init__, so `dataclasses.replace()` resets it.
-    _hash_cache: Optional[int] = field(
+    _hash_cache: int | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -194,46 +194,19 @@ class DataRequest:
             cfg = self.stages[name]
             strategy = cfg.strategy or "default"
 
-            if callable(strategy):
-                # user-provided callable strategy — check directly.
-                check_requires(
-                    strategy,
-                    params=cfg.parameters,
-                    context=f"stage {name!r}",
-                )
-            else:
+            if not callable(strategy):
                 spec = source.regs[name].spec(strategy)
                 if spec is not None:
                     # registered strategy — fetch the function, check it.
-                    fn = source.regs[name].get(strategy)
-                    if fn is not None:
-                        check_requires(
-                            fn,
-                            params=cfg.parameters,
-                            context=f"stage {name!r} strategy {strategy!r}",
-                        )
                     if spec.params_model is not None:
                         validated = spec.params_model(**cfg.parameters)
                         cfg.parameters = validated.model_dump()
 
-            # parameter *values* (sinks, custom transforms, ...) may
-            # carry their own `@requires`. Check after params_model has
-            # validated/normalized cfg.parameters.
-            for pname, pval in cfg.parameters.items():
-                check_value_requires(
-                    pval,
-                    context=f"stage {name!r} parameter {pname!r}",
-                )
-
         for prev, curr in zip(names, names[1:]):
             if prev not in n_set or curr not in n_set:
                 continue
-            prev_spec = source.regs[prev].spec(
-                self.stages[prev].strategy or "default"
-            )
-            curr_spec = source.regs[curr].spec(
-                self.stages[curr].strategy or "default"
-            )
+            prev_spec = source.regs[prev].spec(self.stages[prev].strategy or "default")
+            curr_spec = source.regs[curr].spec(self.stages[curr].strategy or "default")
             if prev_spec is None or curr_spec is None:
                 continue
             if not _types_compatible(prev_spec.output_type, curr_spec.input_type):
@@ -262,28 +235,24 @@ class DataRequest:
         if self._hash_cache is not None:
             return self._hash_cache
 
+        # Python truncates the result of __hash__
+        # to the size of Py_ssize_t (64 - 1, 32 - 1)
+        BASE = 2**31
         if self.cache_key is not None:
-            self._hash_cache = int(self.cache_key) % (2**64)
+            self._hash_cache = self.cache_key % BASE
             return self._hash_cache
-
-        if self.source is None:
-            raise RuntimeError(
-                "Cannot compute DataRequest hash before source is bound. "
-                "Call request.bind(source) or construct with source=... first."
-            )
 
         key_data = {
             # class-level stable identifier — distinguishes subclasses
             # request ids are not necessarily consistent between runs
             "request_class": type(self)._cls_name,
-            "source": self.source.source_id,
             "stages": {k: v.model_dump() for k, v in self.stages.items()},
             "dependencies": sorted(
                 [hash(dep_req) for dep_req in self.dependency_requirements]
             ),
         }
         key = json.dumps(key_data, sort_keys=True, cls=Encoder).encode()
-        self._hash_cache = int(hashlib.md5(key).hexdigest(), base=16) % (2**64)
+        self._hash_cache = int(hashlib.md5(key).hexdigest(), base=16) % BASE
         return self._hash_cache
 
     async def fetch(self):

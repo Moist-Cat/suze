@@ -30,7 +30,10 @@ class SearchConfig(StageConfig):
 class ValidateParams(TypedDict, total=False):
     model: Optional[Any]
     on_error: Literal["raise", "drop", "collect"]
+
+
 _VALIDATE_PARAMS_ADAPTER = TypeAdapter(ValidateParams)
+
 
 class ValidateConfig(StageConfig):
     parameters: ValidateParams = Field(default_factory=ValidateParams)

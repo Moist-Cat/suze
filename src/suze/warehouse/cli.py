@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 import typer
+from typing import Any
 
 from suze.warehouse import configure, get_warehouse
 from suze.quality.types import Severity

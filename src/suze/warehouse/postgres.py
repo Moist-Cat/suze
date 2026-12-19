@@ -26,7 +26,9 @@ class PostgresWarehouse:
 
     def __init__(self, uri: str):
         if sa is None:
-            raise ImportError("pip install sqlalchemy # for suze.warehouse.PostgresWarehouse")
+            raise ImportError(
+                "pip install sqlalchemy # for suze.warehouse.PostgresWarehouse"
+            )
         self.engine = sa.create_engine(uri, future=True)
 
     @staticmethod

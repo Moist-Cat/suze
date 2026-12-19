@@ -23,7 +23,8 @@ The framework supports:
 
 from abc import ABC
 from dataclasses import replace
-from typing import Any, Dict, Optional, Callable
+from typing import Any, Dict, Optional, Callable, ClassVar
+from pathlib import Path
 import asyncio
 import time
 import functools
@@ -31,7 +32,10 @@ import logging
 import traceback
 import inspect
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
 from opentelemetry import trace, metrics
 from opentelemetry.trace import StatusCode, NoOpTracerProvider
 from opentelemetry.metrics import Counter, Histogram, ObservableGauge, NoOpMeterProvider
@@ -44,7 +48,9 @@ from suze.builtins.search import (
 )
 from suze.config import CACHE_DIR, instance_name
 from suze.builtins.loaders import (
-    merge_loader,
+    flatten,
+    select,
+    merge_all,
     split_loader,
     text_loader,
     json_loader,
@@ -387,7 +393,9 @@ class DataSource(ABC):
                 self.source_id,
             )
             if kwargs:
-                raise ValueError(f"({self.source_id}, {request.request_id}) Parameters provided for {stage_name} but no strategy set")
+                raise ValueError(
+                    f"({self.source_id}, {request.request_id}) Parameters provided for {stage_name} but no strategy set"
+                )
             return data
         # Prepare arguments
         # For load stage, no input data, and await
@@ -524,7 +532,7 @@ class DataSource(ABC):
         if not is_leader:
             result = await fut
             if obs is not None:
-                obs.cache_hit(request, result)   # effectively a dedup hit
+                obs.cache_hit(request, result)  # effectively a dedup hit
             if request.enable_telemetry:
                 self._record_metric(
                     "total_execution_time_histogram",
@@ -564,7 +572,8 @@ class DataSource(ABC):
             "cache_key": cache_key,
             "request_id": request_id,
             "parameters": {
-                k: v for k, v in request.stages.items()
+                k: v
+                for k, v in request.stages.items()
                 if k not in {"password", "api_key"}
             },
         }
@@ -633,7 +642,9 @@ class DataSource(ABC):
                 self.metrics["rate_limit_wait_time"] += rate_limit_wait
 
                 if request.enable_telemetry:
-                    self._record_metric("rate_limit_wait_histogram", rate_limit_wait, {})
+                    self._record_metric(
+                        "rate_limit_wait_histogram", rate_limit_wait, {}
+                    )
 
                 execution_start = time.time()
                 stage_name = None
@@ -699,6 +710,7 @@ class DataSource(ABC):
 
                     # final data_size not stage data_size
                     data_size = len(str(data)) if data else 0
+                    m = "bytes"
 
                     if request.enable_telemetry:
                         self._record_metric(
@@ -707,7 +719,9 @@ class DataSource(ABC):
                             {"request.id": request_id},
                         )
 
-                        if hasattr(data, "__len__"):
+                        if hasattr(data, "__len__") and not isinstance(data, str):
+                            data_size = len(data)
+                            m = "records"
                             self._record_metric(
                                 "total_result_count",
                                 len(data),
@@ -715,7 +729,7 @@ class DataSource(ABC):
                             )
 
                     self.logger.info(
-                        f"Successfully fetched {data_size} bytes from {self.source_id} "
+                        f"Successfully fetched {data_size} {m} from {self.source_id} "
                         f"in {total_time:.2f}s (execution: {execution_time:.2f}s)",
                         extra={
                             **log_context,
@@ -756,7 +770,7 @@ class DataSource(ABC):
                     )
 
                     self.logger.error(
-                        f"Data fetch for {self.source_id} failed after {total_time:.2f}s: '{str(e)}' at {stage_name}",
+                        f"({self.source_id}, {request_id}) Failed after {total_time:.2f}s: '{str(e)}' at {stage_name}",
                         extra={
                             **log_context,
                             "total_time": total_time,
@@ -795,7 +809,10 @@ class Multiplexer(DataSource):
         """Initialize a Multiplexer data source."""
         super().__init__(*args, **kwargs)
 
-        self.regs["load"].register("default", merge_loader)
+        self.regs["load"].register("default", flatten)
+        self.regs["load"].register("flatten", flatten)
+        self.regs["load"].register("select", select)
+        self.regs["load"].register("merge", merge_all)
 
         self.regs["search"].register("html", html_search)
         self.regs["search"].register("default", linear_search)
@@ -814,9 +831,9 @@ class Multiplexer(DataSource):
             Dictionary of parameters for merge_loader
         """
         assert (
-            "data_dict" not in params
-        ), f"'data_dict' is a reserved word of {self.__class__.__name__}"
-        return {"data_dict": dependencies} | params
+            "sources" not in params
+        ), f"'sources' is a reserved word of {self.__class__.__name__}"
+        return {"sources": dependencies} | params
 
 
 class Demultiplexer(DataSource):
@@ -887,6 +904,7 @@ class Demultiplexer(DataSource):
 
         return {**params}
 
+
 class WebDataSource(DataSource):
     """
     HTTP/HTTPS data source with async session management and logging.
@@ -925,7 +943,7 @@ class WebDataSource(DataSource):
         rate_limiter=None,
         base_headers: Dict = None,
         cookies: Dict = None,
-        lazy_session = None,
+        lazy_session=None,
         **kwargs,
     ):
         """Initialize a WebDataSource.
@@ -944,7 +962,7 @@ class WebDataSource(DataSource):
             every 5 seconds. Adjust based on API rate limits.
         """
         if rate_limiter is None:
-            rate_limiter = WindowRateLimiter(1 / 5)   # per-instance
+            rate_limiter = WindowRateLimiter(1 / 5)  # per-instance
         super().__init__(source_id, cache, rate_limiter, **kwargs)
         self.base_headers = base_headers or {}
         self.cookies = cookies or {}
@@ -974,6 +992,10 @@ class WebDataSource(DataSource):
         """
         async with self._session_lock:
             if self._session is None and self.lazy_session is None:
+                if aiohttp is None:
+                    raise ImportError(
+                        "pip install aiohttp # for suze.core.source.WebDataSource automatic session"
+                    )
                 self._session = aiohttp.ClientSession(
                     headers=self.base_headers,
                     timeout=aiohttp.ClientTimeout(total=30),
@@ -1135,7 +1157,7 @@ class FileDataSource(DataSource):
         Returns:
             Search strategy identifier ('binary' by default)
         """
-        del dependencies, params
+        del dependencies
 
         file_path = params.get("file_path")
         ordered = params.get("ordered")
@@ -1143,8 +1165,8 @@ class FileDataSource(DataSource):
             ext = Path(file_path).suffix.lower().lstrip(".")
         else:
             ext = "txt"
-        if ext in {"txt", "log"}:
-            return "text"
         if ordered or ext in {"csv", "tsv"}:
             return "binary"
+        if ext in {"txt", "log"}:
+            return "text"
         return "linear"

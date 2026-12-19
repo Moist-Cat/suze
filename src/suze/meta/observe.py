@@ -8,6 +8,7 @@ to poll. This is what makes short-circuit visible: a cache hit fires
 
 from contextvars import ContextVar
 from typing import Any, Optional, Protocol, runtime_checkable
+from pathlib import Path
 
 
 @runtime_checkable
