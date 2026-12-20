@@ -856,7 +856,7 @@ class Demultiplexer(DataSource):
         ...     "load": {
         ...         "parameters": {
         ...             "requests": lambda deps: [
-        ...                 DataRequest(url=f"https://api.example.com/item/{i}")
+        ...                 DataRequest(..., cache_key=f"https://api.example.com/item/{i}")
         ...                 for i in range(10)
         ...             ]
         ...         }

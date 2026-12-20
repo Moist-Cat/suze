@@ -41,9 +41,6 @@ CACHE_DIR = Path(
 
 # Config
 DEBUG = os.getenv(CONFIG_NAME.derive("debug", "variable").v, False)
-FILE_LOGGING = os.getenv(CONFIG_NAME.derive("filelogging", "variable").v, True)
-if isinstance(FILE_LOGGING, str) and not FILE_LOGGING.strip():
-    FILE_LOGGING = False
 DISABLE = os.getenv(CONFIG_NAME.derive("disabletelemetry").v, False)
 
 # Initialize OpenTelemetry once (singleton pattern)
@@ -107,10 +104,6 @@ def init_opentelemetry(service_name: str = root_name):
 
 init_opentelemetry(service_name=APP_NAME)
 
-LOG_DIR = BASE_DIR / "logs"
-if not LOG_DIR.exists():
-    LOG_DIR.mkdir(parents=True)
-
 # Logging
 LOGGERS = {
     "version": 1,
@@ -132,39 +125,20 @@ LOGGERS = {
             "formatter": "basic",
             "level": "DEBUG" if DEBUG else "INFO",
         },
-        "audit_file": (
-            {
-                "class": "logging.handlers.RotatingFileHandler",
-                "maxBytes": 5000000,
-                "backupCount": 5,
-                "filename": LOG_DIR / "api.error.log",
-                "encoding": "utf-8",
-                "formatter": "detailed",
-                "level": "ERROR",
-                # for read-only filesystems
-            }
-            if FILE_LOGGING
-            else {
-                "class": "logging.StreamHandler",
-                "stream": sys.stderr,
-                "formatter": "basic",
-                "level": "ERROR",
-            }
-        ),
     },
     "loggers": {
         "global": {
-            "handlers": ["console", "audit_file"],
+            "handlers": ["console"],
             "level": "DEBUG" if DEBUG else "INFO",
             "propagate": False,
         },
         "user_info": {
-            "handlers": ["console", "audit_file"],
+            "handlers": ["console"],
             "level": "DEBUG" if DEBUG else "INFO",
             "propagate": False,
         },
         "audit": {
-            "handlers": ["audit_file", "console"] if DEBUG else ["audit_file"],
+            "handlers": ["console"],
             "level": "INFO",
             "propagate": False,
         },

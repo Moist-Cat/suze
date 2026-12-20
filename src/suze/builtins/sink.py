@@ -21,6 +21,8 @@ try:
 except ImportError:
     pass
 
+from suze.meta.deps import requires
+
 
 class Sink:
     async def write(self, data: Any, *, request=None) -> Any: ...
@@ -63,6 +65,7 @@ class CallableSink(Sink):
         return data
 
 
+@requires("aiofiles", hint="pip install aiofiles # from suze.builtins.sink.LiteralSink")
 class LiteralSink(Sink):
     """
     Just dump my data.
@@ -150,8 +153,44 @@ class MultiSink(Sink):
         return data
 
 
-async def pipe_sink(data: Any, dependencies, sink=None, **kwargs) -> Any:
-    """Default `pipe` stage handler. Returns data unchanged after writing."""
+# sink.py (excerpt)
+from suze.builtins.codecs import Codec
+from suze.builtins.storage import LocalStorage, Storage
+
+async def pipe_sink(data: Any, dependencies=None, sink=None, **kwargs) -> Any:
+    """Exit stage.
+
+    `sink` accepts:
+      - None         → pass through
+      - Codec        → dump(data) using `path`, `storage` from kwargs
+      - dict         → {"codec": Codec, "path": ..., "storage": ..., **params}
+      - Sink         → legacy, calls .write(data, **kwargs)
+      - Callable     → awaited with data
+    """
     if sink is None:
         return data
-    return await sink.write(data)
+
+    # preferred: codec + kwargs
+    if isinstance(sink, Codec):
+        storage: Storage = kwargs.pop("storage", None) or LocalStorage()
+        path = kwargs.pop("path")
+        await sink.dump(storage, path, data, **kwargs)
+        return data
+
+    # or a declarative spec (nice for pipeline YAML / dict config)
+    if isinstance(sink, dict):
+        spec = dict(sink)
+        codec: Codec = spec.pop("codec")
+        storage = spec.pop("storage", None) or LocalStorage()
+        path = spec.pop("path")
+        params = {**spec, **kwargs}
+        await codec.dump(storage, path, data, **params)
+        return data
+
+    # legacy / escape hatches
+    if hasattr(sink, "write"):
+        return await sink.write(data, **kwargs)
+    if callable(sink):
+        result = sink(data)
+        return await result if inspect.isawaitable(result) else result
+    raise TypeError(f"Unsupported sink: {type(sink).__name__}")
