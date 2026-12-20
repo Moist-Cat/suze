@@ -121,14 +121,6 @@ def load_config(paths: List[Path]) -> DaemonConfig:
 
     entries: List[PipelineEntry] = []
     for raw in merged["pipelines"]:
-        trigger = Trigger(raw.get("trigger", "ttl"))
-        if trigger == Trigger.CRON:
-            try:
-                import croniter  # noqa: F401
-            except ImportError:
-                raise RuntimeError(
-                    f"pipeline {raw['entry']} uses cron but `croniter` is not installed"
-                )
         entry = _resolve_entry(raw.pop("entry"))
         entries.append(
             PipelineEntry(
