@@ -85,9 +85,11 @@ def _resolve(spec: str, cls):
     obj = getattr(mod, name)
     if not isinstance(obj, cls):
         raise TypeError(
-            f"{request!r} should be a {cls.__name__}, " f"got {type(request).__name__}"
+            f"{spec!r} should be a {cls.__name__}, "
+            f"got {type(obj).__name__}"
         )
     return obj
+
 
 def _resolve_entry(spec: str) -> DataRequest:
     return _resolve(spec, DataRequest)
@@ -195,7 +197,7 @@ class PidFile:
 
 
 class Daemon:
-    def __init__(self, cfg: DaemonConfig):
+    def __init__(self, cfg: DaemonConfig, *, install_signals: bool = True):
         self.cfg = cfg
         self.manager = PipelineManager()
         scheduler = cfg.coordinator_config.backend
@@ -207,6 +209,10 @@ class Daemon:
         self._pidfile = PidFile(cfg.pidfile)
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._report_task: Optional[asyncio.Task] = None
+        # R2: start_time lives here so _cmd_ping/_cmd_report work without _amain
+        self._start_time = time.time()
+        # R3: tests opt out of signal handlers
+        self._install_signals = install_signals
 
     # ----- lifecycle -----
 
@@ -250,6 +256,8 @@ class Daemon:
     # ----- signals -----
 
     def _install_signal_handlers(self) -> None:
+        if not self._install_signals:
+            return
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._on_stop_signal, sig)
@@ -489,7 +497,6 @@ class Daemon:
 
 async def _amain(cfg: DaemonConfig) -> int:
     daemon = Daemon(cfg)
-    daemon._start_time = time.time()
     try:
         await daemon.serve()
         return 0

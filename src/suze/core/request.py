@@ -104,9 +104,7 @@ class DataRequest:
     # Cached structural hash. Populated lazily on first __hash__ call
     # (source is often bound after construction). Never participates in
     # __eq__ / __init__, so `dataclasses.replace()` resets it.
-    _hash_cache: int | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
+    _hash_cache: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         cls = type(self)

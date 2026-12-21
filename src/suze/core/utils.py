@@ -47,6 +47,8 @@ class Name:
         description="",
         transform=None,
         lazy=False,
+        permissive=False,
+        auto_derive=False,
     ):
         assert separator not in name, f"Remove {separator} from {name}"
         assert separator not in category, f"Remove {separator} from {category}"
@@ -65,6 +67,8 @@ class Name:
         self.parent = parent
         self.transform = transform
         self.lazy = lazy
+        self.permissive = permissive
+        self.auto_derive = auto_derive
 
         self.tail = []
         self.category_tail = []
@@ -113,11 +117,45 @@ class Name:
         sep = self.separator if self.category_tail else ""
         return self.category_tail + sep + self.category
 
-    def derive(self, name, category="namespace", separator=None, transform=None):
-        if name in self.children:
-            raise ValueError(f"({self.tail=} {self.name}): {name} derived twice.")
+    def derive(
+        self,
+        name,
+        category="namespace",
+        separator=None,
+        transform=None,
+        permissive=None,
+        auto_derive=None,
+        on_conflict="error",
+    ):
+        names = name.split(self.separator, maxsplit=1)
+        if len(names) >= 2:
+            name, tail = names
+        else:
+            tail = None
+
+        if permissive is None:
+            permissive = self.permissive
+        if auto_derive is None:
+            auto_derive = auto_derive
         if separator is None:
             separator = self.separator
+
+        if tail and not permissive:
+            raise ValueError(f"Derivations can not contain {separator}")
+
+        # not permissive => auto_derive
+        # auto_derive => permissive
+        assert (
+            not auto_derive or permissive
+        ), "It is impossive to auto derive if permissive mode is not set"
+
+        if name in self.children and not permissive:
+            msg = f"({self.tail=} {self.name}): {name} derived twice."
+            if on_conflict == "error":
+                raise ValueError(msg)
+            elif on_conflict == "warn":
+                print(msg)
+            # skip
 
         if transform is not None and self.transform is not None:
             # compose in order
@@ -133,6 +171,8 @@ class Name:
             parent=self,
             transform=transform,
             lazy=self.lazy,
+            permissive=permissive,
+            auto_derive=auto_derive,
         )
         self.children[child.name] = child
         return child

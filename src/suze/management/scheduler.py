@@ -67,7 +67,7 @@ class CreditPool:
 
 
 class Scheduler:
-    def __init__(self, manager: PipelineManager, total_credits: int = 4):
+    def __init__(self, manager: PipelineManager, total_credits: int = 4, clock=None):
         self.manager = manager
         self.pool = CreditPool(total_credits)
         self._heap: list[Entry] = []
@@ -76,6 +76,8 @@ class Scheduler:
         self._wakeup = asyncio.Event()
         self._stopped = False
         self._task: Optional[asyncio.Task] = None
+        # R4: injectable clock for deterministic tests
+        self._clock = clock or time.monotonic
 
     # ---------- registration ----------
 
@@ -94,7 +96,7 @@ class Scheduler:
         if trigger == Trigger.CRON and croniter is None:
             raise RuntimeError("cron trigger requires `croniter`")
         entry = Entry(
-            next_check=first_run_at if first_run_at is not None else time.monotonic(),
+            next_check=first_run_at if first_run_at is not None else self._clock(),
             pipeline_id=pipeline_id,
             trigger=trigger,
             interval=interval,
@@ -153,7 +155,7 @@ class Scheduler:
                     pass
                 continue
 
-            now = time.monotonic()
+            now = self._clock()
             entry = self._heap[0]
             if entry.next_check <= now:
                 heapq.heappop(self._heap)
@@ -228,7 +230,7 @@ class Scheduler:
     def _reschedule(self, entry: Entry) -> None:
         if self._stopped:
             return
-        now = time.monotonic()
+        now = self._clock()
         if entry.trigger == Trigger.CRON:
             if croniter is None:
                 return

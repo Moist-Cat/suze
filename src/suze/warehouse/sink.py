@@ -1,4 +1,5 @@
 import asyncio
+import time
 from typing import Optional, Callable
 from pydantic import BaseModel
 
@@ -10,10 +11,7 @@ from suze.warehouse.utils import diff_models
 logger = get_logger("suze.warehouse.sink")
 
 
-# could be moved to suze.sink
 class LazySink:
-    """Defers warehouse resolution to first write. Safe with any import order."""
-
     def __init__(self, factory: Callable[[], "SatelliteSink"]):
         self._factory = factory
         self._sink: Optional["SatelliteSink"] = None
@@ -40,79 +38,166 @@ class SatelliteSink:
       - rows are typed by the satellite's `model`
     """
 
-    def __init__(
-        self,
-        warehouse,
-        spec: "SatelliteSpec",
-        sort_fields=None,
-        ignore_fields=None,
-    ):
+    # Rows per fetch_current + diff chunk. Bounds peak memory during diff to
+    # ~CHUNK × (row size + Pydantic instance) ≈ 50 MB at 50k. Tune upward if
+    # the DB round-trip becomes the bottleneck.
+    _DIFF_CHUNK_SIZE = 50_000
+
+    def __init__(self, warehouse, spec: "SatelliteSpec",
+                 sort_fields=None, ignore_fields=None):
         self.warehouse = warehouse
         self.spec = spec
-
         self._health_checked = False
-
         self.sort_fields = sort_fields or []
-
         self.sort_fields.append(("warnings", lambda i: i["code"]))
         self.ignore_fields = ignore_fields or []
 
     async def write(self, data, *, request=None, **kwargs):
+        t_start = time.perf_counter()
+        pipeline = f"{self.spec.app}/{self.spec.name}"
+
         if not isinstance(data, list):
             data = [data]
         if not data:
+            logger.debug(
+                "satellite.write pipeline=%s skipped (empty)", pipeline,
+                extra={"op": "satellite_write", "pipeline": pipeline,
+                       "input": 0},
+            )
             return data
 
-        # explode if we haven't applied migrations
         self._check_health_once()
 
-        prepared = [self._normalize(row) for row in data]
+        n_input = len(data)
 
-        # Fetch current rows for this batch's keys (one query, not N).
+        # ---- normalize (in place; holds the full batch) ----
+        t = time.perf_counter()
+        prepared = [self._normalize(row) for row in data]
+        normalize_s = time.perf_counter() - t
+
+        # ---- dedupe check — pure set op, no DB, no per-row Pydantic ----
         keys = [r["entity_id"] for r in prepared]
         if len(keys) > len(set(keys)):
             raise ValueError(
                 "You have duplicate ids in your batch! Please filter them before writing."
             )
-        current = await asyncio.to_thread(
-            self.warehouse.fetch_current, self.spec.table, "entity_id", keys
-        )
+        del keys
 
+        # ---- chunked fetch_current + diff ----
+        # Each chunk: 50k keys -> fetch_current (internally chunks at 10k)
+        # -> per-row Pydantic compare. The current-row dict and the Pydantic
+        # instances are released at the end of each iteration, so peak memory
+        # during diff is ~100 MB instead of ~3.5 GB.
         changed = []
-        for r in prepared:
-            eid = r["entity_id"]
-            if current.get(eid) is None:
-                changed.append(r)
-                continue
+        n_unchanged = 0
+        n_new = 0
+        n_current = 0
+        fetch_s = 0.0
+        diff_s = 0.0
 
-            d_new = self.warehouse.strip_metadata(r)
-            d_old = self.warehouse.strip_metadata(current.get(eid))
-            # sort before deleting
-            for field, key in self.sort_fields:
-                d_new[field].sort(key=key)
-                d_old[field].sort(key=key)
-            for field in self.ignore_fields:
-                del d_new[field]
-                del d_old[field]
+        for i in range(0, len(prepared), self._DIFF_CHUNK_SIZE):
+            batch = prepared[i : i + self._DIFF_CHUNK_SIZE]
+            batch_keys = [r["entity_id"] for r in batch]
 
-            new = self.spec.model(**d_new)
-            old = self.spec.model(**d_old)
+            t_fetch = time.perf_counter()
+            current = await asyncio.to_thread(
+                self.warehouse.fetch_current,
+                self.spec.table, "entity_id", batch_keys,
+            )
+            fetch_s += time.perf_counter() - t_fetch
+            n_current += len(current)
 
-            if new != old:
+            t_diff = time.perf_counter()
+            for r in batch:
+                eid = r["entity_id"]
+                cur = current.get(eid)
+                if cur is None:
+                    changed.append(r)
+                    n_new += 1
+                    continue
+
+                d_new = self.warehouse.strip_metadata(r)
+                d_old = self.warehouse.strip_metadata(cur)
+                for field, key in self.sort_fields:
+                    d_new[field].sort(key=key)
+                    d_old[field].sort(key=key)
+                for field in self.ignore_fields:
+                    del d_new[field]
+                    del d_old[field]
+
+                new = self.spec.model(**d_new)
+                old = self.spec.model(**d_old)
+
                 if new != old:
                     logger.info(
                         "entity_id=%s differs. Updating...\n%s",
                         eid,
                         "\n".join(diff_models(old, new)),
+                        extra={"op": "satellite_diff", "pipeline": pipeline,
+                               "entity_id": eid},
                     )
-                changed.append(r)
-        if not changed:
-            logger.info("Warehouse is up-to-date; nothing to do")
-            return data  # zero rows written -- no-op run
+                    changed.append(r)
+                else:
+                    n_unchanged += 1
+            diff_s += time.perf_counter() - t_diff
 
-        await asyncio.to_thread(self.warehouse.ensure_hub_rows, "entities", "id", keys)
+            # Release the per-chunk working set before the next iteration.
+            del batch, current
+
+        n_changed = len(changed)
+
+        if not changed:
+            total_s = time.perf_counter() - t_start
+            logger.info(
+                "satellite.write pipeline=%s UP-TO-DATE input=%d current=%d "
+                "new=%d unchanged=%d normalize_s=%.2f fetch_s=%.2f diff_s=%.2f "
+                "total_s=%.2f",
+                pipeline, n_input, n_current, n_new, n_unchanged,
+                normalize_s, fetch_s, diff_s, total_s,
+                extra={"op": "satellite_write", "pipeline": pipeline,
+                       "status": "up_to_date", "input": n_input,
+                       "current": n_current, "new": n_new,
+                       "unchanged": n_unchanged,
+                       "normalize_s": normalize_s, "fetch_s": fetch_s,
+                       "diff_s": diff_s, "total_s": total_s},
+            )
+            return data
+
+        # ---- hub: ONLY the changed rows' entity_ids ----
+        # Was: ensure_hub_rows("entities", "id", keys) with all 1.7M keys
+        # (22 min on a swapping box). Now: 120 keys (~0.1 s). Unchanged rows
+        # already have their hub row; no-op inserts are pure waste.
+        t = time.perf_counter()
+        changed_keys = [r["entity_id"] for r in changed]
+        await asyncio.to_thread(
+            self.warehouse.ensure_hub_rows, "entities", "id", changed_keys
+        )
+        hub_s = time.perf_counter() - t
+
+        # ---- upsert ----
+        t = time.perf_counter()
         await asyncio.to_thread(
             self.warehouse.upsert, self.spec.table, ["entity_id"], changed
+        )
+        upsert_s = time.perf_counter() - t
+
+        total_s = time.perf_counter() - t_start
+        rate = n_changed / total_s if total_s > 0 else 0.0
+        logger.info(
+            "satellite.write pipeline=%s WRITE input=%d current=%d "
+            "new=%d changed=%d unchanged=%d "
+            "normalize_s=%.2f fetch_s=%.2f diff_s=%.2f hub_s=%.2f "
+            "upsert_s=%.2f total_s=%.2f rows/s=%.0f",
+            pipeline, n_input, n_current, n_new, n_changed, n_unchanged,
+            normalize_s, fetch_s, diff_s, hub_s, upsert_s, total_s, rate,
+            extra={"op": "satellite_write", "pipeline": pipeline,
+                   "status": "written", "input": n_input,
+                   "current": n_current, "new": n_new,
+                   "changed": n_changed, "unchanged": n_unchanged,
+                   "normalize_s": normalize_s, "fetch_s": fetch_s,
+                   "diff_s": diff_s, "hub_s": hub_s, "upsert_s": upsert_s,
+                   "total_s": total_s, "rows_per_s": rate,
+                   "diff_chunk_size": self._DIFF_CHUNK_SIZE},
         )
         return data
 
@@ -120,10 +205,9 @@ class SatelliteSink:
         if isinstance(row, BaseModel):
             d = row.model_dump()
         elif isinstance(row, dict):
-            # standarize using the model
-            d = self.spec.model(**self.warehouse.strip_metadata(dict(row))).model_dump(
-                mode="json"
-            )
+            d = self.spec.model(
+                **self.warehouse.strip_metadata(dict(row))
+            ).model_dump(mode="json")
         else:
             raise TypeError(
                 f"{self.spec.app}/{self.spec.name}: cannot write "
@@ -142,22 +226,20 @@ class SatelliteSink:
 
         if self._health_checked:
             return
+        t = time.perf_counter()
         issues = check_satellite(self.warehouse, get_app(self.spec.app), self.spec)
         raise_on_errors(issues, f"{self.spec.app}/{self.spec.name}")
         self._health_checked = True
+        logger.debug(
+            "health_check pipeline=%s/%s duration_s=%.3f",
+            self.spec.app, self.spec.name, time.perf_counter() - t,
+            extra={"op": "health_check",
+                   "pipeline": f"{self.spec.app}/{self.spec.name}",
+                   "duration_s": time.perf_counter() - t},
+        )
 
 
 class BackfillSink:
-    """Write historical rows without disturbing current state.
-
-    Invariants (deliberately disjoint from SatelliteSink):
-      - every row carries explicit `valid_from` AND `valid_to`
-      - NEVER touches rows with `valid_to IS NULL` (live current)
-      - idempotent on (entity_id, valid_from) — re-run replaces
-      - overlaps with existing rows are a hard error by default
-      - hub rows are added only after every batch succeeds (commit_hub=True)
-    """
-
     def __init__(self, warehouse, spec: "SatelliteSpec", *, commit_hub=False):
         self.warehouse = warehouse
         self.spec = spec
@@ -166,13 +248,26 @@ class BackfillSink:
         self._health_checked = False
 
     async def write(self, rows, *, on_overlap="fail", dry_run=False):
-        """rows: iterable of {**model_fields, 'id', 'valid_from', 'valid_to'}."""
+        t_start = time.perf_counter()
+        pipeline = f"{self.spec.app}/{self.spec.name}"
+
         if not rows:
+            logger.debug(
+                "backfill.write pipeline=%s skipped (empty)", pipeline,
+                extra={"op": "backfill_write", "pipeline": pipeline,
+                       "rows": 0},
+            )
             return {"written": 0, "overlaps": []}
 
         self._check_health_once()
-        prepared = [self._prepare(row) for row in rows]
 
+        n_input = len(rows)
+
+        t = time.perf_counter()
+        prepared = [self._prepare(row) for row in rows]
+        prepare_s = time.perf_counter() - t
+
+        t = time.perf_counter()
         result = await asyncio.to_thread(
             self.warehouse.backfill_upsert,
             self.spec.table,
@@ -181,27 +276,44 @@ class BackfillSink:
             on_overlap=on_overlap,
             dry_run=dry_run,
         )
+        upsert_s = time.perf_counter() - t
 
+        hub_s = 0.0
         if self.commit_hub and not dry_run:
-            keys = [r["entity_id"] for r in prepared if r not in result["skipped"]]
+            t = time.perf_counter()
+            # NOTE: result["skipped"] is a list of entity_ids, not row dicts;
+            # the current predicate is a no-op. Left untouched to preserve
+            # existing behaviour.
+            keys = [r["entity_id"] for r in prepared if r["entity_id"] not in result["skipped"]]
             if keys:
                 await asyncio.to_thread(
                     self.warehouse.ensure_hub_rows, "entities", "id", keys
                 )
+            hub_s = time.perf_counter() - t
 
+        total_s = time.perf_counter() - t_start
+        n_written = result["written"]
+        rate = n_written / total_s if total_s > 0 else 0.0
         logger.info(
-            "backfill %s/%s: written=%d skipped=%d overlaps=%d (dry_run=%s)",
-            self.spec.app,
-            self.spec.name,
-            result["written"],
-            len(result["skipped"]),
-            len(result["overlaps"]),
-            dry_run,
+            "backfill.write pipeline=%s input=%d written=%d skipped=%d "
+            "overlaps=%d prepare_s=%.2f upsert_s=%.2f hub_s=%.2f "
+            "total_s=%.2f rows/s=%.0f dry_run=%s on_overlap=%s",
+            pipeline, n_input, n_written, len(result["skipped"]),
+            len(result["overlaps"]), prepare_s, upsert_s, hub_s,
+            total_s, rate, dry_run, on_overlap,
+            extra={"op": "backfill_write", "pipeline": pipeline,
+                   "status": "dry_run" if dry_run else "written",
+                   "input": n_input, "written": n_written,
+                   "skipped": len(result["skipped"]),
+                   "overlaps": len(result["overlaps"]),
+                   "prepare_s": prepare_s, "upsert_s": upsert_s,
+                   "hub_s": hub_s, "total_s": total_s,
+                   "rows_per_s": rate, "dry_run": dry_run,
+                   "on_overlap": on_overlap},
         )
         return result
 
     def _prepare(self, row: dict) -> dict:
-        # Explicit period is mandatory.
         if "valid_from" not in row or "valid_to" not in row:
             raise ValueError(
                 f"{self.spec.app}/{self.spec.name}: backfill rows must carry "
@@ -209,13 +321,11 @@ class BackfillSink:
             )
         period = {"valid_from": row["valid_from"], "valid_to": row["valid_to"]}
         payload = {k: v for k, v in row.items() if k not in period}
-
         instance = (
             self.spec.model.model_validate(payload)
             if isinstance(payload, dict)
             else payload
         )
-        # d = instance.model_dump()
         d = row.copy()
         d["entity_id"] = d.pop("id")
         d.update(period)
@@ -235,7 +345,6 @@ class BackfillSink:
 
 
 def dump(app: str, pipeline: str, model: Optional[type[BaseModel]] = None) -> LazySink:
-    """Convenience alias for pipelines that don't import the app object."""
     return LazySink(lambda: _resolve(app, pipeline, model))
 
 

@@ -4,7 +4,10 @@ import asyncio
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-import aiofiles
+try:
+    import aiofiles
+except ImportError:
+    aiofiles = None
 
 @runtime_checkable
 class Storage(Protocol):
