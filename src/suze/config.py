@@ -1,8 +1,5 @@
 from pathlib import Path
-import os
-import sys
-import logging
-import logging.config
+import os, sys, logging, logging.config
 
 from opentelemetry import trace, metrics
 from opentelemetry.sdk.resources import Resource
@@ -12,97 +9,85 @@ from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExport
 from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
 from opentelemetry.sdk.metrics.export import (
-    PeriodicExportingMetricReader,
-    ConsoleMetricExporter,
+    PeriodicExportingMetricReader, ConsoleMetricExporter,
 )
 
-from suze.core.utils import Name, NameRegistry
+from ns.main import Name, NameRegistry
+from ns.renderers import (
+    DefaultRenderer, OtelRenderer, PrometheusRenderer,
+    EnvRenderer, LoggerRenderer, JsonKeyRenderer,
+)
 
-EXPORT_TIMEOUT_SEC = 2  # gRPC call timeout (seconds)
-EXPORT_TIMEOUT_MS = 2_000  # processor/reader timeout (ms)
+EXPORT_TIMEOUT_SEC = 2
+EXPORT_TIMEOUT_MS = 2_000
 
+# -- registry ----------------------------------------------------------------
 root_registry = NameRegistry("root")
-root_name = Name(
-    "suze", "library", separator=".", verbose_name="Suze - E.T.L. pipeline generator"
-)
-# logical instances in the program (as opposed to class metadata)
-instance_name = Name("instance", "runtime-object")
+root_registry.register_renderer("default", DefaultRenderer())
+root_registry.register_renderer("otel", OtelRenderer())
+root_registry.register_renderer("prometheus", PrometheusRenderer(
+    category_suffixes={"counter": "_total", "histogram": "_seconds", "info": "_info"},
+))
+root_registry.register_renderer("env", EnvRenderer())
+root_registry.register_renderer("logger", LoggerRenderer())
+root_registry.register_renderer("json", JsonKeyRenderer())
 
-CONFIG_NAME = root_name.derive(
-    "config", "library-configuration-variables", separator="_", transform=str.upper
+# -- names (one logical tree; every target renders from it) ------------------
+root_name = root_registry.root(
+    "suze", "library", verbose_name="Suze - E.T.L. pipeline orchestrator",
 )
+instance_name = root_name.derive("instance", "runtime-object")
 
+configs = root_name.derive("configs", "module")
+debug_var = configs.derive("debug", "variable")
+disable_var = configs.derive("disabletelemetry", "variable")
+cachedir_var = configs.derive("cachedir", "variable")
+
+# -- config (rendered at the boundary) ---------------------------------------
+APP_NAME = root_name.render("otel")           # "suze"
 APP_VERBOSE_NAME = root_name.verbose_name
-APP_NAME = root_name.name
 BASE_DIR = Path(__file__).parent
-CACHE_DIR = Path(
-    os.getenv(CONFIG_NAME.derive("cachedir", "variable").v, BASE_DIR / "cache")
-)
+CACHE_DIR = Path(os.getenv(cachedir_var.render("env"), BASE_DIR / "cache"))
+DEBUG = os.getenv(debug_var.render("env"), "false").lower() == "true"
+DISABLE = os.getenv(disable_var.render("env"), "false").lower() == "true"
 
-# Config
-DEBUG = os.getenv(CONFIG_NAME.derive("debug", "variable").v, False)
-DISABLE = os.getenv(CONFIG_NAME.derive("disabletelemetry").v, False)
-
-# Initialize OpenTelemetry once (singleton pattern)
+# -- OTel init ---------------------------------------------------------------
 _otel_initialized = False
 
-
-def init_opentelemetry(service_name: str = root_name):
-    """Initialize OpenTelemetry with OTLP exporter"""
+def init_opentelemetry(service_name: str = APP_NAME):
     global _otel_initialized
-
     if _otel_initialized:
         return
-
-    # Create resource
-    resource = Resource.create(
-        {
-            "service.name": service_name,
-            "service.version": "1.0.0",
-            "telemetry.sdk.name": "opentelemetry",
-            "telemetry.sdk.language": "python",
-        }
-    )
-
-    # Initialize tracing
+    resource = Resource.create({
+        "service.name": service_name,
+        "service.version": "1.0.0",
+        "telemetry.sdk.name": "opentelemetry",
+        "telemetry.sdk.language": "python",
+    })
     if not DISABLE:
-        trace_provider = TracerProvider(resource=resource)
-        span_exporter = (
-            OTLPSpanExporter(timeout=EXPORT_TIMEOUT_SEC)
-            if DEBUG is False
-            else ConsoleSpanExporter()
-        )
-        trace_provider.add_span_processor(
-            BatchSpanProcessor(
-                span_exporter,
-                max_queue_size=2_048,  # bounded queue -> drops instead of blocking
-                schedule_delay_millis=2_000,
-                max_export_batch_size=512,
-                export_timeout_millis=EXPORT_TIMEOUT_MS,  # default 30_000!
-            )
-        )
-        trace.set_tracer_provider(trace_provider)
+        tp = TracerProvider(resource=resource)
+        span_exporter = (OTLPSpanExporter(timeout=EXPORT_TIMEOUT_SEC)
+                         if not DEBUG else ConsoleSpanExporter())
+        tp.add_span_processor(BatchSpanProcessor(
+            span_exporter,
+            max_queue_size=2_048, schedule_delay_millis=2_000,
+            max_export_batch_size=512, export_timeout_millis=EXPORT_TIMEOUT_MS,
+        ))
+        trace.set_tracer_provider(tp)
 
-        # Initialize metrics
-        metric_exporter = (
-            OTLPMetricExporter(timeout=EXPORT_TIMEOUT_SEC)
-            if DEBUG is False
-            else ConsoleMetricExporter()
-        )
+        metric_exporter = (OTLPMetricExporter(timeout=EXPORT_TIMEOUT_SEC)
+                           if not DEBUG else ConsoleMetricExporter())
         reader = PeriodicExportingMetricReader(
             metric_exporter,
-            export_interval_millis=30_000,  # don't hammer a dead collector
-            export_timeout_millis=EXPORT_TIMEOUT_MS,  # default 30_000!
+            export_interval_millis=30_000,
+            export_timeout_millis=EXPORT_TIMEOUT_MS,
         )
-        meter_provider = MeterProvider(resource=resource, metric_readers=[reader])
-        metrics.set_meter_provider(meter_provider)
-
-    # asyncio
-
+        metrics.set_meter_provider(
+            MeterProvider(resource=resource, metric_readers=[reader])
+        )
     _otel_initialized = True
 
-
-init_opentelemetry(service_name=APP_NAME)
+init_opentelemetry()
 
 # Logging
 LOGGERS = {
@@ -148,12 +133,12 @@ LOGGERS = {
         "level": "WARNING",
     },
 }
-
+#
 logging.config.dictConfig(LOGGERS)
 
-global_logger = logging.getLogger("global")
+# equivalent to get_logger(root_name, "global")
+global_logger = logging.getLogger(f"global.{root_name}")
 
-variables = []
-for var in root_name.walk(["config"]):
-    variables.append(var.v)
+# -- env var listing (category filter, rendered per target) ------------------
+variables = [n.render("env") for n in configs.walk() if n.category == "variable"]
 global_logger.info("Available configuration variables: %s", variables)
