@@ -47,14 +47,14 @@ def test_encode_decode_roundtrip():
 
 
 def test_encode_non_serializable_uses_str():
-    out = encode({"x": object()})
+    out = encode({"protocol": 1, "x": object()})
     decoded = decode(out)
     # str(object) contains "at 0x"
     assert "0x" in decoded["x"]
 
 
 def test_decode_unicode():
-    msg = {"s": "héllo 世界"}
+    msg = {"s": "héllo 世界", "protocol": 1}
     assert decode(encode(msg)) == msg
 
 

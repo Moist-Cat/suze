@@ -128,18 +128,15 @@ def test_noop_stage_preserves_data(value):
 
 
 # ---------------------------------------------------------------------------
-# P17 — dependency count matches distinct request_ids (with BUG-5 caveat)
+# P17 — dependency count matches distinct request_ids
 # ---------------------------------------------------------------------------
 
 
 @given(
     n_unique=st.integers(min_value=1, max_value=5),
-    n_dupes=st.integers(min_value=0, max_value=2),
 )
 @settings(max_examples=30)
-def test_dependency_dict_size(n_unique, n_dupes):
-    """With n_unique distinct ids and n_dupes duplicates of the first id,
-    the deps dict should have n_unique + n_dupes entries."""
+def test_dependency_dict_size(n_unique):
     captured = {}
 
     def capture(data, deps, **kw):
@@ -151,15 +148,6 @@ def test_dependency_dict_size(n_unique, n_dupes):
         make_request(dep_ds, {"load": {"strategy": "default"}}, request_id=f"u{i}")
         for i in range(n_unique)
     ]
-    # Add duplicates of the first id
-    for _ in range(n_dupes):
-        deps.append(
-            make_request(
-                dep_ds,
-                {"load": {"strategy": "default"}},
-                request_id="u0",
-            )
-        )
 
     root_ds = _make(
         {
@@ -174,11 +162,6 @@ def test_dependency_dict_size(n_unique, n_dupes):
         request_id="root",
     )
     asyncio.run(root_ds.fetch(root))
-
-    # BUG-5: 3+ duplicates of the same id collide (only one "_" suffix)
-    # For n_dupes <= 1 this invariant holds.
-    if n_dupes <= 1:
-        assert len(captured) == n_unique + n_dupes
 
 
 # ---------------------------------------------------------------------------

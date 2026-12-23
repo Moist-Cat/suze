@@ -1,25 +1,34 @@
+"""Schema diff and DDL execution.
+
+``plan()`` returns ``(actions, errors)``. ``actions`` are ``base.Action``
+instances (backend-agnostic); ``apply()`` renders and executes them
+against the active warehouse.
+
+Policy: additive-only. New columns are added; dropped columns and type
+changes are reported as errors, never auto-applied.
+"""
+
+from suze.warehouse.base import Action, AddColumn, CreateTable
 from suze.warehouse.construct import columns_for_model
 from suze.warehouse.registry import iter_satellites
+from suze.warehouse.utils import add_metadata
 
 
-BASE_COLUMNS = {
-    "valid_from": "TIMESTAMPTZ NOT NULL",
-    "valid_to": "TIMESTAMPTZ",
-    "_ingested_at": "TIMESTAMPTZ NOT NULL",
-}
-
-
-def plan(warehouse, *, apps=None) -> list[str]:
-    """Return the DDL needed to bring tables up to the registered schemas.
-
-    Policy: additive-only. New columns OK; missing columns OK to add; type
-    changes and dropped columns are *refused* and reported as errors.
-    """
-    actions: list[str] = []
+def plan(
+    warehouse,
+    *,
+    apps: set[str] | None = None,
+) -> tuple[list[Action], list[str]]:
+    actions: list[Action] = []
     errors: list[str] = []
+    tm = warehouse.type_map()
 
     if not warehouse.table_exists("entities"):
-        actions.append("CREATE TABLE entities (id TEXT PRIMARY KEY);")
+        actions.append(CreateTable(
+            table="entities",
+            columns={"id": f"{tm.text} NOT NULL"},
+            primary_key=["id"],
+        ))
 
     for app, pipeline_name in iter_satellites():
         if apps and app.name not in apps:
@@ -27,38 +36,54 @@ def plan(warehouse, *, apps=None) -> list[str]:
         spec = app.satellites[pipeline_name]
         if not spec.managed:
             continue
-        desired: dict[str, str] = {"entity_id": "TEXT NOT NULL"}
-        for field, type_ in columns_for_model(spec.model).items():
-            if field == "id":
-                continue
-            desired[field.lower()] = type_
-        desired.update(BASE_COLUMNS)
+
+        desired = add_metadata(
+            columns_for_model(
+                spec.model, type_map=tm, columnar_fields=spec.columnar_fields,
+            ),
+            tm,
+        )
 
         if not warehouse.table_exists(spec.table):
-            cols = ",\n  ".join(f"{n} {t}" for n, t in desired.items())
-            actions.append(
-                f"CREATE TABLE {spec.table} (\n  {cols},\n  PRIMARY KEY (entity_id, valid_from)\n);"
-            )
+            actions.append(CreateTable(
+                table=spec.table,
+                columns=desired,
+                primary_key=["entity_id", "valid_from"],
+            ))
             continue
 
         actual = warehouse.table_columns(spec.table)
+        actual_lower = {k.lower() for k in actual}
+        desired_lower = {k.lower() for k in desired}
+
         for name, type_ in desired.items():
-            default = ""
-            if name.lower() not in actual:
+            if name.lower() not in actual_lower:
                 if "NOT NULL" in type_:
                     errors.append(
-                        f"Please alter table manually and SET DEFAULT for {name}"
+                        f"{spec.table}.{name}: cannot auto-add NOT NULL column; "
+                        f"ALTER TABLE manually with a default, or make the "
+                        f"field Optional"
                     )
-                    default = "DEFAULT [must be set manually]"
-                actions.append(
-                    f"ALTER TABLE {spec.table} ADD COLUMN {name} {type_} {default};"
-                )
-            # Type drift: report, don't fix. Postgres type names are noisy.
-        for name in actual:
-            if name.lower() not in desired:
+                actions.append(AddColumn(
+                    table=spec.table, name=name, type_=type_,
+                ))
+
+        for name in sorted(set(actual)):
+            if name.lower() not in desired_lower:
                 errors.append(
                     f"{spec.table}.{name} exists in DB but not in schema "
                     f"(additive-only policy: drop it via a migration, then "
                     f"re-run plan)"
                 )
+
     return actions, errors
+
+
+def apply(warehouse, actions: list[Action]) -> list[str]:
+    """Render and execute each action. Returns the executed statements."""
+    executed: list[str] = []
+    for action in actions:
+        for stmt in warehouse.render(action):
+            warehouse.execute(stmt)
+            executed.append(stmt)
+    return executed

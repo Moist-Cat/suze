@@ -251,8 +251,8 @@ class Name:
         description: str = "",
         verbose_name: Optional[str] = None,
         owner: str = "",
-        on_conflict: str = "error",
-        auto_create: bool = False,
+        on_conflict: str = "warn",
+        auto_create: bool = True,
     ) -> "Name":
         if category is None:
             # inherit

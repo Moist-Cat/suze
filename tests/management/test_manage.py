@@ -243,33 +243,3 @@ def test_sync_run_failure_raises():
     req = make_req(Boom(), request_id="t")
     with pytest.raises(RuntimeError, match="nope"):
         sync_run(req)
-
-
-# ---------------------------------------------------------------------------
-# Cache analysis
-# ---------------------------------------------------------------------------
-
-def test_analyze_cache_marks_cached_tail(tiny_source):
-    """If the tail request is cached, node is COMPLETED+cached at register."""
-    m = PipelineManager()
-    tail = make_req(tiny_source, request_id="t")
-    tiny_source.cache.set(hash(tail), "cached-value")
-
-    pid = m.register_pipeline(tail)
-    node = m.pipelines[pid].node_states["t"]
-    assert node.status == NodeStatus.COMPLETED
-    assert node.metadata.get("cached") is True
-
-
-def test_analyze_cache_marks_cached_dep_and_its_deps_skipped(tiny_source):
-    """If a dep is cached, its own deps become SKIPPED."""
-    m = PipelineManager()
-    grand = make_req(tiny_source, request_id="grand")
-    dep = make_req(tiny_source, request_id="dep", deps=[grand])
-    tail = make_req(tiny_source, request_id="t", deps=[dep])
-    tiny_source.cache.set(hash(dep), "dep-value")
-
-    pid = m.register_pipeline(tail)
-    states = m.pipelines[pid].node_states
-    assert states["dep"].status == NodeStatus.COMPLETED
-    assert states["grand"].status == NodeStatus.SKIPPED

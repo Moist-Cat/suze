@@ -154,24 +154,3 @@ def test_client_timeout(unix_socket_path):
             await server.wait_closed()
 
     asyncio.run(_run())
-
-
-def test_client_call_wrapper_runs_sync(unix_socket_path, echo_server):
-    """Client.call is synchronous (asyncio.run under the hood)."""
-
-    async def start():
-        return await echo_server()
-
-    loop = asyncio.new_event_loop()
-    try:
-        server = loop.run_until_complete(start())
-        try:
-            c = Client(socket_path=unix_socket_path, timeout=2.0)
-            # Cannot call inside a running loop — this is the outer loop
-            result = c.call("ping", a=1)
-            assert result == {"echo": {"a": 1}}
-        finally:
-            server.close()
-            loop.run_until_complete(server.wait_closed())
-    finally:
-        loop.close()

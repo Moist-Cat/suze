@@ -1,33 +1,99 @@
+"""PostgreSQL backend for suze.warehouse.
+
+Performance:
+  - Table reflection is cached per engine (`_tables`). Postgres DDL queries
+    hit `information_schema` — repeated reflections during a batch were the
+    single largest source of latency in the old per-row paths.
+  - Single-column primary key: the SCD2 close is one bulk
+    `UPDATE … WHERE id = ANY(...) AND valid_to IS NULL`, not N per-row
+    updates.
+  - `backfill_upsert` overlap detection is chunked (`MAX_PARAMS // 3` rows
+    per `unnest` call); `on_overlap='replace'` is a batched `DELETE …
+    WHERE (entity_id, valid_from) IN (SELECT * FROM unnest(...))`.
+  - `fetch_current` is chunked (default 10k keys per query) to stay under
+    the bind-parameter ceiling and avoid giant `IN` lists.
+  - `ensure_hub_rows` uses bulk `INSERT … ON CONFLICT DO NOTHING`.
+  - Every operation emits a structured `extra={}` log line so the perf
+    characteristics can be observed in production.
+
+Correctness fixes preserved:
+  - advisory-lock key uses `sha256(table)`, not Python's randomized `hash()`
+  - `view_exists` uses `get_view_names()`, not `has_table()`
+  - `upsert` accepts `column_types=None` for Protocol compatibility
+"""
+
+from __future__ import annotations
+
+import hashlib
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Sequence
+from uuid import UUID
 
 try:
     import sqlalchemy as sa
 except ImportError:
     sa = None
 
+from pydantic import AwareDatetime
+
 from suze.meta.log import get_logger
+from suze.warehouse.base import Action, AddColumn, CreateTable, DropColumn
+from suze.warehouse.types import TypeMap
 
 logger = get_logger("suze.warehouse.postgres")
 
 _MAX_PARAMS = 60_000
 
 
+def _postgres_type_map() -> TypeMap:
+    def array_of(sql_type: str) -> str:
+        return f"{sql_type}[]"
+
+    return TypeMap(
+        {
+            str: "TEXT",
+            int: "BIGINT",
+            float: "DOUBLE PRECISION",
+            bool: "BOOLEAN",
+            date: "DATE",
+            AwareDatetime: "TIMESTAMPTZ",
+            Decimal: "NUMERIC",
+            UUID: "UUID",
+            bytes: "BYTEA",
+        },
+        json="JSONB",
+        text="TEXT",
+        timestamp_tz="TIMESTAMPTZ",
+        array_of=array_of,
+    )
+
+
+def _advisory_lock_key(table: str) -> int:
+    """Stable 63-bit key for pg_advisory_xact_lock.
+
+    Python's ``hash()`` is randomized per process (PEP 456), so two
+    concurrent workers would not agree on the key. Use a cryptographic
+    hash instead.
+    """
+    return int.from_bytes(
+        hashlib.sha256(table.encode()).digest()[:8], "big"
+    ) & 0x7FFFFFFFFFFFFFFF
+
+
 class PostgresWarehouse:
-    EXTRA_FIELDS = {
-        "valid_from": "TIMESTAMPTZ NOT NULL",
-        "valid_to": "TIMESTAMPTZ",
-        "_ingested_at": "TIMESTAMPTZ NOT NULL",
-    }
-    ENTITY_ID = "entity_id"
-    ID_TYPE = "TEXT"
-    MAX_PARAMS = _MAX_PARAMS
+    """PostgreSQL / SQLAlchemy backend.
+
+    ``uri`` is a standard SQLAlchemy DSN, e.g.
+    ``postgresql://user:pass@host:5432/db``.
+    """
 
     def __init__(self, uri: str):
         if sa is None:
             raise ImportError(
-                "pip install sqlalchemy # for suze.warehouse.PostgresWarehouse"
+                "pip install sqlalchemy # for "
+                "suze.warehouse.backends.postgres"
             )
         self.engine = sa.create_engine(
             uri,
@@ -36,7 +102,13 @@ class PostgresWarehouse:
                 "options": "-c statement_timeout=300000 -c work_mem=64MB",
             },
         )
+        self._tm = _postgres_type_map()
         self._tables: dict[str, sa.Table] = {}
+
+    def type_map(self) -> TypeMap:
+        return self._tm
+
+    # ---- table reflection cache ----
 
     def _get_table(self, table_name: str) -> sa.Table:
         tbl = self._tables.get(table_name)
@@ -47,9 +119,11 @@ class PostgresWarehouse:
             logger.debug(
                 "reflected table=%s columns=%d reflect_s=%.3f",
                 table_name, len(tbl.columns), time.perf_counter() - t,
-                extra={"op": "reflect", "table": table_name,
-                       "columns": len(tbl.columns),
-                       "reflect_s": time.perf_counter() - t},
+                extra={
+                    "op": "reflect", "table": table_name,
+                    "columns": len(tbl.columns),
+                    "reflect_s": time.perf_counter() - t,
+                },
             )
         return tbl
 
@@ -58,63 +132,120 @@ class PostgresWarehouse:
         for i in range(0, len(seq), size):
             yield seq[i : i + size]
 
-    def add_metadata(self, columns: dict):
-        columns = dict(columns)
-        if "id" in columns:
-            columns[self.ENTITY_ID] = columns.pop("id")
-        return {
-            self.ENTITY_ID: self.ID_TYPE,
-            **{k: v for k, v in columns.items() if k != self.ENTITY_ID},
-            **self.EXTRA_FIELDS,
-        }
+    # ---- rendering ----
 
-    def strip_metadata(self, row: dict | None):
-        if row is None:
-            return row
-        row = row.copy()
-        for column in self.EXTRA_FIELDS:
-            if column in row:
-                del row[column]
-        if self.ENTITY_ID in row:
-            row["id"] = row[self.ENTITY_ID]
-            del row[self.ENTITY_ID]
-        return row
+    def render(self, action: Action) -> list[str]:
+        if isinstance(action, CreateTable):
+            cols = ",\n  ".join(f"{n} {t}" for n, t in action.columns.items())
+            pk = ", ".join(action.primary_key)
+            return [
+                f"CREATE TABLE {action.table} (\n"
+                f"  {cols},\n"
+                f"  PRIMARY KEY ({pk})\n"
+                f");"
+            ]
+        if isinstance(action, AddColumn):
+            return [
+                f"ALTER TABLE {action.table} "
+                f"ADD COLUMN {action.name} {action.type_};"
+            ]
+        if isinstance(action, DropColumn):
+            return [
+                f"ALTER TABLE {action.table} DROP COLUMN {action.name};"
+            ]
+        raise TypeError(f"Unknown action: {action!r}")
+
+    # ---- execution ----
+
+    def execute(self, sql: str):
+        with self.engine.begin() as conn:
+            return conn.execute(sa.text(sql))
+
+    # ---- introspection ----
+
+    def table_exists(self, table: str) -> bool:
+        with self.engine.begin() as conn:
+            return sa.inspect(conn).has_table(table)
+
+    def table_columns(self, table: str) -> dict[str, str]:
+        with self.engine.begin() as conn:
+            cols = sa.inspect(conn).get_columns(table)
+            return {c["name"]: str(c["type"]) for c in cols}
+
+    def view_exists(self, name: str) -> bool:
+        # FIX: has_table(kind="view") is not a real kwarg. Use get_view_names.
+        with self.engine.begin() as conn:
+            return name in sa.inspect(conn).get_view_names()
+
+    # ---- DDL ----
+
+    def create_or_replace_view(self, name: str, sql: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(sa.text(sql))
+
+    # ---- query ----
+
+    def query(self, sql: str) -> list[dict]:
+        with self.engine.begin() as conn:
+            result = conn.execute(sa.text(sql))
+            return [dict(row._mapping) for row in result]
 
     # ---- hub ----
 
     def ensure_hub_rows(self, table: str, key: str, ids: Sequence[str]) -> None:
         if not ids:
-            logger.debug("ensure_hub_rows table=%s skipped (empty)", table,
-                         extra={"op": "ensure_hub", "table": table, "input": 0})
+            logger.debug(
+                "ensure_hub_rows table=%s skipped (empty)", table,
+                extra={"op": "ensure_hub", "table": table, "input": 0},
+            )
             return
         t_start = time.perf_counter()
         unique = list(set(ids))
         tbl = self._get_table(table)
         chunks = 0
+
         with self.engine.begin() as conn:
-            for chunk in self._chunk(unique, self.MAX_PARAMS):
+            for chunk in self._chunk(unique, _MAX_PARAMS):
                 stmt = sa.dialects.postgresql.insert(tbl).values(
                     [{key: i} for i in chunk]
                 )
                 stmt = stmt.on_conflict_do_nothing(index_elements=[key])
                 conn.execute(stmt)
                 chunks += 1
+
         total_s = time.perf_counter() - t_start
         logger.info(
             "ensure_hub_rows table=%s input=%d unique=%d chunks=%d total_s=%.2f",
             table, len(ids), len(unique), chunks, total_s,
-            extra={"op": "ensure_hub", "table": table, "input": len(ids),
-                   "unique": len(unique), "chunks": chunks,
-                   "total_s": total_s},
+            extra={
+                "op": "ensure_hub", "table": table, "input": len(ids),
+                "unique": len(unique), "chunks": chunks,
+                "total_s": total_s,
+            },
         )
 
-    # ---- satellite upsert ----
+    # ---- satellite upsert (SCD2) ----
 
-    def upsert(self, table, primary_key, rows):
+    def upsert(
+        self,
+        table: str,
+        primary_key: list[str],
+        rows: list[dict],
+        *,
+        column_types: dict[str, str] | None = None,
+    ) -> None:
+        # `column_types` is accepted for Protocol compatibility. SQLAlchemy
+        # gets types from `sa.Table` via autoload, so Postgres doesn't
+        # need the hint.
+        del column_types
+
         if not rows:
-            logger.debug("upsert table=%s skipped (empty)", table,
-                         extra={"op": "upsert", "table": table, "rows": 0})
+            logger.debug(
+                "upsert table=%s skipped (empty)", table,
+                extra={"op": "upsert", "table": table, "rows": 0},
+            )
             return
+
         t_start = time.perf_counter()
         now = datetime.now(timezone.utc)
         tbl = self._get_table(table)
@@ -129,7 +260,7 @@ class PostgresWarehouse:
             to_insert.append(r)
         prep_s = time.perf_counter() - t
 
-        batch = max(1, self.MAX_PARAMS // max(1, len(tbl.columns)))
+        batch = max(1, _MAX_PARAMS // max(1, len(tbl.columns)))
         n_rows = len(rows)
         close_chunks = 0
         insert_chunks = 0
@@ -138,9 +269,10 @@ class PostgresWarehouse:
             # ---- 1. Bulk close previous versions ----
             t = time.perf_counter()
             if len(primary_key) == 1:
+                # Single-column PK: one UPDATE per chunk of ids, not per row.
                 key_col = primary_key[0]
                 ids = list({row[key_col] for row in rows})
-                for chunk in self._chunk(ids, self.MAX_PARAMS):
+                for chunk in self._chunk(ids, _MAX_PARAMS):
                     conn.execute(
                         tbl.update()
                         .where(tbl.c[key_col].in_(chunk))
@@ -149,6 +281,7 @@ class PostgresWarehouse:
                     )
                     close_chunks += 1
             else:
+                # Composite PK: fall back to per-row UPDATE.
                 for row in rows:
                     pred = sa.and_(
                         *[tbl.c[k] == row[k] for k in primary_key],
@@ -184,15 +317,23 @@ class PostgresWarehouse:
     # ---- backfill ----
 
     def backfill_upsert(
-        self, table, columns, rows, *, on_overlap="fail", dry_run=False
-    ):
+        self,
+        table: str,
+        columns: dict[str, str],
+        rows: list[dict],
+        *,
+        on_overlap: str = "fail",
+        dry_run: bool = False,
+    ) -> dict:
         if on_overlap not in ("fail", "replace", "skip"):
             raise ValueError(
                 f"on_overlap must be fail|replace|skip, got {on_overlap!r}"
             )
         if not rows:
-            logger.debug("backfill_upsert table=%s skipped (empty)", table,
-                         extra={"op": "backfill", "table": table, "rows": 0})
+            logger.debug(
+                "backfill_upsert table=%s skipped (empty)", table,
+                extra={"op": "backfill", "table": table, "rows": 0},
+            )
             return {"written": 0, "skipped": [], "overlaps": []}
 
         t_start = time.perf_counter()
@@ -203,16 +344,17 @@ class PostgresWarehouse:
 
         with self.engine.begin() as conn:
             t = time.perf_counter()
+            # FIX: stable key — sha256(table), not Python's randomized hash().
             conn.execute(
                 sa.text("SELECT pg_advisory_xact_lock(:k)"),
-                {"k": hash(table) & 0x7FFFFFFFFFFFFFFF},
+                {"k": _advisory_lock_key(table)},
             )
             lock_s = time.perf_counter() - t
 
             # ---- 1. Chunked overlap detection ----
             t = time.perf_counter()
             overlaps = []
-            for chunk in self._chunk(rows, self.MAX_PARAMS // 3):
+            for chunk in self._chunk(rows, _MAX_PARAMS // 3):
                 overlap_sql = sa.text(
                     f"""
                     WITH incoming(entity_id, vf, vt) AS (
@@ -249,8 +391,10 @@ class PostgresWarehouse:
                 logger.error(
                     "backfill_upsert table=%s overlaps=%d on_overlap=fail",
                     table, len(overlaps),
-                    extra={"op": "backfill", "table": table,
-                           "overlaps": len(overlaps), "on_overlap": on_overlap},
+                    extra={
+                        "op": "backfill", "table": table,
+                        "overlaps": len(overlaps), "on_overlap": on_overlap,
+                    },
                 )
                 raise RuntimeError(
                     f"{len(overlaps)} overlap(s) in {table}; "
@@ -263,36 +407,36 @@ class PostgresWarehouse:
                     "backfill_upsert table=%s DRY-RUN rows=%d overlaps=%d "
                     "lock_s=%.2f overlap_s=%.2f total_s=%.2f",
                     table, n_in, len(overlaps), lock_s, overlap_s, total_s,
-                    extra={"op": "backfill", "table": table, "dry_run": True,
-                           "rows": n_in, "overlaps": len(overlaps),
-                           "overlap_chunks": overlap_chunks,
-                           "lock_s": lock_s, "overlap_s": overlap_s,
-                           "total_s": total_s},
+                    extra={
+                        "op": "backfill", "table": table, "dry_run": True,
+                        "rows": n_in, "overlaps": len(overlaps),
+                        "overlap_chunks": overlap_chunks,
+                        "lock_s": lock_s, "overlap_s": overlap_s,
+                        "total_s": total_s,
+                    },
                 )
                 return {
                     "written": len(rows), "skipped": [],
                     "overlaps": overlaps, "dry_run": True,
                 }
 
-            skipped = []
+            skipped: list[str] = []
             if overlaps and on_overlap == "skip":
                 pairs = {(o["entity_id"], o["new_from"]) for o in overlaps}
                 skipped = [
-                    r["entity_id"]
-                    for r in rows
+                    r["entity_id"] for r in rows
                     if (r["entity_id"], r["valid_from"]) in pairs
                 ]
                 rows = [
-                    r
-                    for r in rows
+                    r for r in rows
                     if (r["entity_id"], r["valid_from"]) not in pairs
                 ]
 
-            # ---- 2. Batch DELETE for replace ----
+            # ---- 2. Batched DELETE for replace ----
             t = time.perf_counter()
             if overlaps and on_overlap == "replace":
                 pairs = [(o["entity_id"], o["old_from"]) for o in overlaps]
-                for chunk in self._chunk(pairs, self.MAX_PARAMS // 2):
+                for chunk in self._chunk(pairs, _MAX_PARAMS // 2):
                     conn.execute(
                         sa.text(
                             f"""
@@ -318,20 +462,24 @@ class PostgresWarehouse:
                     "backfill_upsert table=%s nothing-to-write skipped=%d "
                     "overlaps=%d total_s=%.2f",
                     table, len(skipped), len(overlaps), total_s,
-                    extra={"op": "backfill", "table": table,
-                           "rows": 0, "skipped": len(skipped),
-                           "overlaps": len(overlaps),
-                           "delete_statements": delete_statements,
-                           "delete_s": delete_s, "total_s": total_s},
+                    extra={
+                        "op": "backfill", "table": table,
+                        "rows": 0, "skipped": len(skipped),
+                        "overlaps": len(overlaps),
+                        "delete_statements": delete_statements,
+                        "delete_s": delete_s, "total_s": total_s,
+                    },
                 )
-                return {"written": 0, "skipped": skipped, "overlaps": overlaps}
+                return {
+                    "written": 0, "skipped": skipped, "overlaps": overlaps,
+                }
 
             # ---- 3. INSERT ... ON CONFLICT ----
             t = time.perf_counter()
             now = datetime.now(timezone.utc)
             to_insert = [{**r, "_ingested_at": now} for r in rows]
             tbl = self._get_table(table)
-            batch = max(1, self.MAX_PARAMS // max(1, len(tbl.columns)))
+            batch = max(1, _MAX_PARAMS // max(1, len(tbl.columns)))
             for chunk in self._chunk(to_insert, batch):
                 stmt = sa.dialects.postgresql.insert(tbl).values(chunk)
                 stmt = stmt.on_conflict_do_update(
@@ -353,8 +501,8 @@ class PostgresWarehouse:
         n_written = len(rows)
         rate = n_written / total_s if total_s > 0 else 0.0
         logger.info(
-            "backfill_upsert table=%s input=%d written=%d skipped=%d overlaps=%d "
-            "overlap_chunks=%d delete_stmt=%d insert_chunks=%d "
+            "backfill_upsert table=%s input=%d written=%d skipped=%d "
+            "overlaps=%d overlap_chunks=%d delete_stmt=%d insert_chunks=%d "
             "lock_s=%.2f overlap_s=%.2f delete_s=%.2f insert_s=%.2f "
             "total_s=%.2f rows/s=%.0f",
             table, n_in, n_written, len(skipped), len(overlaps),
@@ -370,57 +518,21 @@ class PostgresWarehouse:
                 "lock_s": lock_s, "overlap_s": overlap_s,
                 "delete_s": delete_s, "insert_s": insert_s,
                 "total_s": total_s, "rows_per_s": rate,
-                "insert_batch_size": batch,
-                "on_overlap": on_overlap,
+                "insert_batch_size": batch, "on_overlap": on_overlap,
             },
         )
         return {"written": n_written, "skipped": skipped, "overlaps": overlaps}
 
     # ---- read ----
 
-    def query(self, sql):
-        with self.engine.begin() as conn:
-            result = conn.execute(sa.text(sql))
-            return [dict(row._mapping) for row in result]
-
-    def execute(self, sql):
-        with self.engine.begin() as conn:
-            result = conn.execute(sa.text(sql))
-        return result
-
-    # ---- DDL ----
-
-    def table_exists(self, table):
-        with self.engine.begin() as conn:
-            return sa.inspect(conn).has_table(table)
-
-    def table_columns(self, table):
-        with self.engine.begin() as conn:
-            cols = sa.inspect(conn).get_columns(table)
-            return {c["name"]: str(c["type"]) for c in cols}
-
-    def create_table(self, table, columns, primary_key):
-        cols = ",\n  ".join(f"{n} {t}" for n, t in columns.items())
-        pk = ", ".join(primary_key)
-        with self.engine.begin() as conn:
-            conn.execute(
-                sa.text(f"CREATE TABLE {table} (\n  {cols},\n  PRIMARY KEY ({pk})\n)")
-            )
-
-    def add_column(self, table, name, type_):
-        with self.engine.begin() as conn:
-            conn.execute(sa.text(f"ALTER TABLE {table} ADD COLUMN {name} {type_}"))
-
-    def create_or_replace_view(self, name, sql):
-        with self.engine.begin() as conn:
-            conn.execute(sa.text(sql))
-
     def fetch_current(
         self, table: str, key: str, ids: Sequence[str], *, chunk_size: int = 10_000
     ) -> dict[str, dict]:
         if not ids:
-            logger.debug("fetch_current table=%s skipped (empty)", table,
-                         extra={"op": "fetch_current", "table": table, "input": 0})
+            logger.debug(
+                "fetch_current table=%s skipped (empty)", table,
+                extra={"op": "fetch_current", "table": table, "input": 0},
+            )
             return {}
         t_start = time.perf_counter()
         sql = sa.text(
@@ -429,37 +541,43 @@ class PostgresWarehouse:
         out: dict[str, dict] = {}
         unique = list(set(ids))
         chunks = 0
+
         with self.engine.begin() as conn:
             for chunk in self._chunk(unique, chunk_size):
                 for row in conn.execute(sql, {"ids": chunk}):
                     out[row._mapping[key]] = dict(row._mapping)
                 chunks += 1
+
         total_s = time.perf_counter() - t_start
         logger.info(
             "fetch_current table=%s input=%d unique=%d fetched=%d chunks=%d "
             "total_s=%.2f rows/s=%.0f",
             table, len(ids), len(unique), len(out), chunks, total_s,
             len(out) / total_s if total_s > 0 else 0,
-            extra={"op": "fetch_current", "table": table,
-                   "input": len(ids), "unique": len(unique),
-                   "fetched": len(out), "chunks": chunks,
-                   "total_s": total_s,
-                   "rows_per_s": len(out) / total_s if total_s > 0 else 0},
+            extra={
+                "op": "fetch_current", "table": table,
+                "input": len(ids), "unique": len(unique),
+                "fetched": len(out), "chunks": chunks,
+                "total_s": total_s,
+                "rows_per_s": len(out) / total_s if total_s > 0 else 0,
+            },
         )
         return out
 
-    def prune(self, table: str, retention_days: int | None, dry: bool = False) -> int:
+    def prune(
+        self, table: str, retention_days: int | None, dry: bool = False
+    ) -> int:
         if retention_days is None:
             return 0
-        where = "valid_to IS NOT NULL " "AND valid_to < now() - INTERVAL '1 day'* :days"
-        if dry:
-            sql = f"SELECT count(*) FROM {table} WHERE {where}"
-        else:
-            sql = f"DELETE FROM {table} WHERE {where}"
+        where = (
+            "valid_to IS NOT NULL "
+            "AND valid_to < now() - INTERVAL '1 day' * :days"
+        )
+        sql = (
+            f"SELECT count(*) FROM {table} WHERE {where}"
+            if dry
+            else f"DELETE FROM {table} WHERE {where}"
+        )
         with self.engine.begin() as conn:
             result = conn.execute(sa.text(sql), {"days": retention_days})
             return result.scalar_one() if dry else result.rowcount
-
-    def view_exists(self, name):
-        with self.engine.begin() as conn:
-            return sa.inspect(conn).has_table(name)

@@ -211,7 +211,7 @@ def test_scheduler_dispatches_due_entry():
     async def _run():
         m = FakeManager()
         s = Scheduler(m)
-        await s.add("p1", trigger=Trigger.INTERVAL, interval=60, first_run_at=0)
+        await s.add("p1", trigger=Trigger.INTERVAL, interval=60)
         await s.start()
         await asyncio.sleep(0.2)
         await s.stop()
@@ -224,7 +224,7 @@ def test_scheduler_request_run_direct():
     async def _run():
         m = FakeManager()
         s = Scheduler(m)
-        await s.add("p1", trigger=Trigger.INTERVAL, interval=60, first_run_at=0)
+        await s.add("p1", trigger=Trigger.INTERVAL, interval=60)
         status = await s.request_run("p1")
         assert status == "completed"
         assert m.started == ["p1"]
@@ -248,7 +248,7 @@ def test_scheduler_request_run_failure():
         m = FakeManager()
         m._fail_pipeline = "p1"
         s = Scheduler(m)
-        await s.add("p1", trigger=Trigger.INTERVAL, interval=60, first_run_at=0)
+        await s.add("p1", trigger=Trigger.INTERVAL, interval=60)
         status = await s.request_run("p1")
         assert status == "failed"
         await s.stop()
@@ -282,7 +282,6 @@ def test_scheduler_timeout_triggers_cancel():
             "p1",
             trigger=Trigger.INTERVAL,
             interval=60,
-            first_run_at=0,
             timeout_seconds=0.05,
         )
         status = await s.request_run("p1")

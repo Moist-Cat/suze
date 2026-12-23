@@ -91,12 +91,15 @@ class Scheduler:
         ttl_threshold: float = 60.0,
         cost: int = 1,
         timeout_seconds: Optional[float] = None,
-        first_run_at: Optional[float] = None,
     ) -> None:
+        if pipeline_id in self._entries:
+            logger.warning("%s was sheduled twice", pipeline_id)
+            return
+
         if trigger == Trigger.CRON and croniter is None:
             raise RuntimeError("cron trigger requires `croniter`")
         entry = Entry(
-            next_check=first_run_at if first_run_at is not None else self._clock(),
+            next_check=self._clock(),
             pipeline_id=pipeline_id,
             trigger=trigger,
             interval=interval,
@@ -111,6 +114,10 @@ class Scheduler:
 
     async def remove(self, pipeline_id: str) -> None:
         self._entries.pop(pipeline_id, None)
+        # do not schedule a removed pipeline
+        for entry in self._heap.copy():
+            if entry.pipeline_id == pipeline_id:
+                self._heap.remove(entry)
         task = self._active.pop(pipeline_id, None)
         if task is not None and not task.done():
             task.cancel()
@@ -160,6 +167,8 @@ class Scheduler:
             if entry.next_check <= now:
                 heapq.heappop(self._heap)
                 if not entry.enabled:
+                    # in case it's enabled again
+                    self._reschedule(entry)
                     continue
                 asyncio.create_task(self._dispatch(entry))
                 continue
@@ -187,6 +196,10 @@ class Scheduler:
         remove-from-schedule) are one-line swaps.
         """
         acquired = await self.pool.acquire(entry.cost)
+
+        if self._stopped:
+            return
+
         try:
             try:
                 task = self.manager.start_pipeline(entry.pipeline_id)

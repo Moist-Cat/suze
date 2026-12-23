@@ -71,7 +71,10 @@ def encode(msg: dict) -> bytes:
 
 
 def decode(line: bytes) -> dict:
-    return json.loads(line.decode())
+    msg = json.loads(line.decode())
+    if msg["protocol"] > PROTOCOL_VERSION:
+        raise ProtocolError(f"Incompatible version {PROTOCOL_VERSION}")
+    return msg
 
 
 class ProtocolError(Exception):

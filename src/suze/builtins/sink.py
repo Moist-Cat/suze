@@ -4,7 +4,7 @@
 framework. Keeping `load` as the only entry and `pipe` as the only exit
 means intermediate stages are guaranteed pure in-memory transforms.
 
-Implement `Sink` (duck-typed: `async def write(data, *, request=None)`)
+Implement `Sink` (duck-typed: `async def write(data)`)
 and drop it into `parameters.sink` of the pipe stage.
 """
 
@@ -25,7 +25,7 @@ from suze.meta.deps import requires
 
 
 class Sink:
-    async def write(self, data: Any, *, request=None) -> Any: ...
+    async def write(self, data: Any) -> Any: ...
 
     def __str__(self):
         return self.__class__.__name__
@@ -34,7 +34,7 @@ class Sink:
 class NullSink(Sink):
     """Discard. Default when no sink is configured."""
 
-    async def write(self, data, *, request=None):
+    async def write(self, data):
         return data
 
 
@@ -45,7 +45,7 @@ class MemorySink(Sink):
         self.records: list = []
         self.writes = 0
 
-    async def write(self, data, *, request=None):
+    async def write(self, data):
         self.records.append(data)
         self.writes += 1
         return data
@@ -57,7 +57,7 @@ class CallableSink(Sink):
     def __init__(self, fn: Callable):
         self.fn = fn
 
-    async def write(self, data, *, request=None):
+    async def write(self, data):
         if inspect.iscoroutinefunction(self.fn):
             await self.fn(data)
         else:
@@ -74,7 +74,7 @@ class LiteralSink(Sink):
     def __init__(self, path, field=None):
         self.path = Path(path)
 
-    async def write(self, data, *, request=None):
+    async def write(self, data):
         if not isinstance(data, list):
             data = [data]
         for item in data:
@@ -100,7 +100,7 @@ class JSONSink(Sink):
         self.path = Path(path)
         self.field = field
 
-    async def write(self, data, *, request=None):
+    async def write(self, data):
         if not isinstance(data, list):
             data = [data]
         for item in data:
@@ -122,7 +122,7 @@ class CSVSink(Sink):
         self.fieldnames = fieldnames
         self._header_written = False
 
-    async def write(self, data, *, request=None):
+    async def write(self, data):
         if not isinstance(data, list):
             data = [data]
         if not data:
@@ -148,8 +148,8 @@ class MultiSink(Sink):
     def __init__(self, *sinks: Sink):
         self.sinks = sinks
 
-    async def write(self, data, *, request=None):
-        await asyncio.gather(*(s.write(data, request=request) for s in self.sinks))
+    async def write(self, data):
+        await asyncio.gather(*(s.write(data) for s in self.sinks))
         return data
 
 

@@ -250,7 +250,6 @@ class PipelineManager:
         state.node_states = node_states
         self.pipelines[pipeline_id] = state
 
-        self._analyze_cache(pipeline_id, tail_request)
         state.completed_nodes = sum(
             1
             for ns in node_states.values()
@@ -312,38 +311,6 @@ class PipelineManager:
 
         order = self._calculate_execution_levels(adjacency, node_states.keys())
         return node_states, order
-
-    def _analyze_cache(
-        self,
-        pipeline_id: str,
-        request: DataRequest,
-        visited: Optional[set] = None,
-    ) -> None:
-        if visited is None:
-            visited = set()
-        if request.request_id in visited:
-            return
-        visited.add(request.request_id)
-
-        node = self.pipelines[pipeline_id].node_states.get(request.request_id)
-        if node is None or node.status in (NodeStatus.COMPLETED, NodeStatus.SKIPPED):
-            return
-
-        if request.source and request.source.cache.exists(hash(request)):
-            node.status = NodeStatus.COMPLETED
-            node.metadata["cached"] = True
-            # Descendants will never be fetched — mark SKIPPED
-            stack = list(request.dependency_requirements)
-            while stack:
-                dep = stack.pop()
-                dep_node = self.pipelines[pipeline_id].node_states.get(dep.request_id)
-                if dep_node is None or dep_node.status == NodeStatus.SKIPPED:
-                    continue
-                dep_node.status = NodeStatus.SKIPPED
-                stack.extend(dep.dependency_requirements)
-        else:
-            for dep in request.dependency_requirements:
-                self._analyze_cache(pipeline_id, dep, visited)
 
     def _calculate_execution_levels(
         self, adjacency: Dict[str, List[str]], node_ids

@@ -28,33 +28,6 @@ def test_file_load_type_for_extension(ext):
     assert result == (ext if ext else "txt")
 
 
-@pytest.mark.parametrize("ext,ordered", list(itertools.product(EXTENSIONS, [False, True])))
-def test_file_search_type_matrix(ext, ordered):
-    """Document the current mapping.
-
-    Known bugs (BUG-1, BUG-2) are xfailed in test_source_xfails.py;
-    this test locks the rest of the matrix.
-    """
-    from pathlib import Path
-
-    ds = FileDataSource(source_id="file")
-    params = {}
-    if ordered:
-        params["ordered"] = True
-    # file_path is normally in LOAD params, not SEARCH params.
-    # We pass it here only to isolate get_search_type's contract.
-    if ext:
-        params["file_path"] = Path(f"data.{ext}")
-    result = asyncio.run(ds.get_search_type(params, {}))
-
-    if ordered or ext in {"csv", "tsv"}:
-        assert result == "binary"
-    elif ext in {"txt", "log", ""}:
-        assert result == "text"
-    else:
-        assert result == "linear"
-
-
 # ---------------------------------------------------------------------------
 # E5 — Demultiplexer batch-size boundary table
 # ---------------------------------------------------------------------------

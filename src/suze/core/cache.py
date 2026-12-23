@@ -80,6 +80,8 @@ class CacheBackend(ABC):
         # Update operation stats
         if operation in self._operation_stats:
             self._operation_stats[operation] += 1
+        else:
+            self._operation_stats[operation] = 1
 
         # Record operation counter
         base_attrs = {
@@ -155,9 +157,6 @@ class CacheBackend(ABC):
         start_time = time.time()
 
         with self._lock:
-            metadata = self._load_metadata()
-            self.key_ttl = metadata.get("ttl", {})
-
             if self.total_size >= self.max_size_bytes:
                 self.evict()
             self.expire(key)
@@ -274,11 +273,6 @@ class CacheBackend(ABC):
             "max_size_bytes": self.max_size_bytes,
             "default_ttl": self.default_ttl,
             "operation_stats": self._operation_stats.copy(),
-            "hit_ratio": (
-                self._get_hit_ratio_callback().__next__().value
-                if (self._operation_stats["hits"] + self._operation_stats["misses"]) > 0
-                else 0.0
-            ),
         }
 
 
@@ -315,9 +309,7 @@ class FileCache(CacheBackend):
             ttl = {int(key): value for key, value in data["ttl"].items()}
             return {"access": access, "ttl": ttl}
         except (json.JSONDecodeError, OSError) as e:
-            self.logger.warning(f"Failed to load metadata: {e}")
-        except FileNotFoundError:
-            self.logger.error(f"No meta file {self.meta_path}")
+            self.logger.error(f"Failed to load metadata: {e}")
 
         # Return empty metadata if file doesn't exist or can't be read
         return {"access": {}, "ttl": {}}
@@ -342,7 +334,7 @@ class FileCache(CacheBackend):
         except (pickle.PickleError, OSError, FileNotFoundError) as e:
             self.logger.warning(f"Cache corruption detected for {key}: {e}")
             self._record_operation("corruption", key, attributes={"error": str(e)})
-            self._delete(key)
+            self.delete(key)
             return None
 
     def _set(self, key: int, value: Any):
@@ -361,7 +353,7 @@ class FileCache(CacheBackend):
         except (pickle.PickleError, OSError, TypeError) as e:
             self.logger.error(f"Failed to cache {key}, {value}: {e}")
             self._record_operation("write_error", key, attributes={"error": str(e)})
-            self._delete(key)
+            self.delete(key)
             raise
 
     def _delete(self, key: int):
@@ -398,15 +390,6 @@ class FileCache(CacheBackend):
         except (OSError, FileNotFoundError) as e:
             self.logger.error("Error getting filesize (%s)", str(cache_path))
             self._record_operation("size_error", key, attributes={"error": str(e)})
-            return 0
-
-    def _estimate_size(self, key: int) -> int:
-        """Estimate size of cached item."""
-        cache_path = self._get_cache_path(key)
-        try:
-            return os.path.getsize(cache_path)
-        except (OSError, FileNotFoundError) as e:
-            self.logger.error("Error getting filesize (%s)", str(cache_path))
             return 0
         return 0
 
@@ -507,3 +490,9 @@ class NoCache(CacheBackend):
 
     def __iter__(self):
         return iter([])
+
+    def get(self, key: int) -> Optional[Any]:
+        return None
+
+    def set(self, key: int, value: Any, ttl: float = None):
+        return None

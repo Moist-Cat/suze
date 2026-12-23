@@ -77,7 +77,7 @@ class PipelineEntry:
 
 def _resolve(spec: str, cls):
     if ":" not in spec:
-        raise ValueError(f"factory {spec!r} must be 'module:callable'")
+        raise ValueError(f"factory {spec!r} must be 'module:request'")
     mod_name, name = spec.split(":", 1)
     import importlib
 
@@ -85,8 +85,7 @@ def _resolve(spec: str, cls):
     obj = getattr(mod, name)
     if not isinstance(obj, cls):
         raise TypeError(
-            f"{spec!r} should be a {cls.__name__}, "
-            f"got {type(obj).__name__}"
+            f"{spec!r} should be a {cls.__name__}, " f"got {type(obj).__name__}"
         )
     return obj
 
@@ -404,10 +403,9 @@ class Daemon:
         return {"cancelled": pipeline_id}
 
     async def _cmd_trigger(self, pipeline_id: str) -> dict:
-        await self.coordinator.request_run(pipeline_id)
+        asyncio.create_task(self.coordinator.request_run(pipeline_id))
         return {
             "triggered": pipeline_id,
-            "status": self.coordinator.summaries()[pipeline_id],
         }
 
     async def _cmd_enable(self, pipeline_id: str) -> dict:

@@ -44,6 +44,7 @@ from suze.core.cache import CacheBackend, FileCache, NoCache
 from suze.builtins.search import (
     binary_search,
     linear_search,
+    text_search,
     html_search,
 )
 from suze.config import CACHE_DIR, instance_name
@@ -144,12 +145,6 @@ class DataSource(ABC):
             n = cls._source_counter
             cls._source_counter += 1
             source_id = f"{cls.__name__}{n}"
-
-        name: str
-        if instance_name.separator in source_id:
-            name = source_id.split(instance_name.separator)[-1]
-        else:
-            name = source_id
 
         self.source_id = source_id
         if cache is not None:
@@ -418,6 +413,8 @@ class DataSource(ABC):
         else:
             # All other stages receive data from previous stage
             # and dependencies, and operations are done in-memory
+            if inspect.iscoroutinefunction(func):
+                raise ValueError(f"({func}) async functions are not allowed outside load/sink")
             result = func(data, dependencies, **kwargs)
 
         # Record stage metrics
@@ -612,11 +609,8 @@ class DataSource(ABC):
                 for dep_req, task in zip(request.dependency_requirements, tasks):
                     rid = dep_req.request_id
                     if rid in dependencies:
-                        self.logger.warning(
-                            f"Duplicate request {rid} on {self.source_id}",
-                            extra={"datasource_id": self.source_id, "request_id": rid},
-                        )
-                        rid = rid + "_"
+                        msg = f"Duplicate request {rid} on {self.source_id}",
+                        raise ValueError(msg)
                     dependencies[rid] = task.result()
 
                 dep_resolution_time = time.time() - dep_resolution_start
@@ -1102,7 +1096,7 @@ class FileDataSource(DataSource):
         ...         "parameters": {"file_path": Path("data.json")}
         ...     },
         ...     "search": {
-        ...         "parameters": {"pattern": "search_term"}
+        ...         "parameters": {"query": "search_term"}
         ...     }
         ... })
     """
@@ -1125,6 +1119,7 @@ class FileDataSource(DataSource):
         self.regs["search"].register("default", linear_search)
         self.regs["search"].register("linear", linear_search)
         self.regs["search"].register("binary", binary_search)
+        self.regs["search"].register("text", text_search)
 
     async def get_load_type(self, params, dependencies) -> str:
         """Auto-detect file type from extension.
@@ -1143,30 +1138,3 @@ class FileDataSource(DataSource):
         del dependencies
         ext = params["file_path"].suffix.lower().lstrip(".")
         return ext if ext else "txt"
-
-    async def get_search_type(self, params, dependencies):
-        """Determine the appropriate search strategy.
-
-        By default, uses binary search for file operations as it's generally
-        more efficient for sorted data.
-
-        Args:
-            params: Request parameters
-            dependencies: Unused (kept for API consistency)
-
-        Returns:
-            Search strategy identifier ('binary' by default)
-        """
-        del dependencies
-
-        file_path = params.get("file_path")
-        ordered = params.get("ordered")
-        if file_path is not None:
-            ext = Path(file_path).suffix.lower().lstrip(".")
-        else:
-            ext = "txt"
-        if ordered or ext in {"csv", "tsv"}:
-            return "binary"
-        if ext in {"txt", "log"}:
-            return "text"
-        return "linear"

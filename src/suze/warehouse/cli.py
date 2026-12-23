@@ -1,3 +1,12 @@
+"""Warehouse CLI.
+
+Changes vs. the previous version:
+  - ``plan`` / ``apply`` now render ``Action`` objects via ``wh.render()``
+    instead of assuming each action is already a SQL string.
+  - ``_collect_audit_findings`` uses the shared ``strip_metadata`` helper.
+  - ``backfill`` cleans up a stray ``await_ =`` assignment.
+"""
+
 import math
 import json
 from decimal import Decimal
@@ -7,10 +16,11 @@ from pathlib import Path
 import typer
 from typing import Any
 
-from suze.warehouse import configure, get_warehouse
+from suze.warehouse import get_warehouse
 from suze.quality.types import Severity
 from suze.warehouse.migrate import plan
 from suze.warehouse.registry import get_app, iter_apps, iter_satellites
+from suze.warehouse.utils import strip_metadata
 from suze.warehouse.views import build_view_sql, sync_views
 from suze.warehouse.health import check_all, Level
 
@@ -20,8 +30,8 @@ app = typer.Typer(help="Warehouse operations")
 @dataclass
 class AuditFinding:
     level: Level
-    scope: str  # "app/pipeline"
-    target: str  # physical table
+    scope: str
+    target: str
     message: str
     code: str | None = None
     row: int | None = None
@@ -35,7 +45,6 @@ def _is_numeric(v: Any) -> bool:
 
 
 def _value_key(v: Any) -> Any:
-    """Hashable key for distinct/top-value counting; falls back to repr()."""
     try:
         hash(v)
         return v
@@ -44,7 +53,6 @@ def _value_key(v: Any) -> Any:
 
 
 def _nearest_rank(sorted_vals: list[float], q: float) -> float:
-    """Nearest-rank percentile -- standard for ops stats, no numpy needed."""
     k = max(1, math.ceil(q * len(sorted_vals)))
     return sorted_vals[k - 1]
 
@@ -56,17 +64,14 @@ class ColumnProfile:
     non_null: int = 0
     distinct: int = 0
     is_numeric: bool = False
-    # numeric-only
     min: float | None = None
     max: float | None = None
     mean: float | None = None
     p50: float | None = None
     p95: float | None = None
     p99: float | None = None
-    # non-numeric, low-cardinality
     top: list[tuple[str, int]] = field(default_factory=list)
 
-    # private accumulators
     _all_numeric: bool = field(default=True, repr=False)
     _values: list[float] = field(default_factory=list, repr=False)
     _seen: set = field(default_factory=set, repr=False)
@@ -128,7 +133,6 @@ _LEVEL_RANK = {Level.ERROR: 0, Level.WARN: 1, Level.INFO: 2, Level.OK: 3}
 
 def _bootstrap(entry: str) -> None:
     import importlib
-
     importlib.import_module(entry)
 
 
@@ -138,7 +142,8 @@ def cmd_plan(entry: str):
     wh = get_warehouse()
     actions, errors = plan(wh)
     for a in actions:
-        typer.echo(a)
+        for stmt in wh.render(a):
+            typer.echo(stmt)
     for e in errors:
         typer.secho(f"ERROR: {e}", fg="red")
     if not actions and not errors:
@@ -156,9 +161,10 @@ def cmd_apply(entry: str):
             typer.secho(f"ERROR: {e}", fg="red")
         raise typer.Exit(1)
     for a in actions:
-        typer.echo(a)
-        wh.execute(a)  # DDL executes through the same engine
-    typer.echo(f"applied {len(actions)} statement(s)")
+        for stmt in wh.render(a):
+            typer.echo(stmt)
+            wh.execute(stmt)
+    typer.echo(f"applied {len(actions)} action(s)")
 
 
 @app.command("apps")
@@ -199,8 +205,6 @@ def cmd_prune(entry: str, dry_run: bool = False):
     total = 0
     for app, pipe_name in iter_satellites():
         spec = app.satellites[pipe_name]
-        # no current-only mode
-        # requires backend changes and it destroys data
         if spec.retention_days is None:
             continue
         n = wh.prune(spec.table, spec.retention_days, dry_run)
@@ -213,7 +217,6 @@ def cmd_prune(entry: str, dry_run: bool = False):
 @app.command("check")
 def cmd_check(entry: str, strict: bool = False):
     _bootstrap(entry)
-
     issues = check_all(get_warehouse())
     if not issues:
         typer.secho("OK: no schema drift detected", fg="green")
@@ -234,7 +237,6 @@ def cmd_check(entry: str, strict: bool = False):
 def _collect_audit_findings(
     warehouse, sample: int, *, with_metrics: bool = False
 ) -> AuditReport:
-    """Sample current rows per satellite and reconstruct each through the model."""
     from suze.warehouse.reconstruct import model_for_columns, ColumnDecodingError
     from suze.warehouse.registry import iter_satellites
 
@@ -249,12 +251,14 @@ def _collect_audit_findings(
             table_profiles = report.metrics.setdefault(spec.table, {})
 
         rows = warehouse.query(
-            f"SELECT * FROM {spec.table} WHERE valid_to IS NULL AND quarantined is false LIMIT {int(sample)}"
+            f"SELECT * FROM {spec.table} "
+            f"WHERE valid_to IS NULL AND quarantined is false "
+            f"LIMIT {int(sample)}"
         )
         report.rows_scanned += len(rows)
 
         for i, row in enumerate(rows):
-            stripped = warehouse.strip_metadata(row)
+            stripped = strip_metadata(row)
 
             if table_profiles is not None:
                 for col, val in stripped.items():
@@ -265,41 +269,34 @@ def _collect_audit_findings(
 
             try:
                 record = model_for_columns(
-                    spec.model,
-                    stripped,
+                    spec.model, stripped,
                     columnar_fields=spec.columnar_fields,
                 )
             except ColumnDecodingError as e:
-                report.findings.append(
-                    AuditFinding(
-                        level=Level.ERROR,
-                        scope=f"{app.name}/{pipe_name}",
-                        target=spec.table,
-                        message=f"row {i}: decoding failed: {e}",
-                        row=i,
-                    )
-                )
+                report.findings.append(AuditFinding(
+                    level=Level.ERROR,
+                    scope=f"{app.name}/{pipe_name}",
+                    target=spec.table,
+                    message=f"row {i}: decoding failed: {e}",
+                    row=i,
+                ))
                 continue
 
             for w in record.warnings:
-                report.findings.append(
-                    AuditFinding(
-                        level=_SEVERITY_TO_LEVEL.get(w.severity, Level.WARN),
-                        scope=f"{app.name}/{pipe_name}",
-                        target=spec.table,
-                        message=f"row {i}: {w.message}",
-                        code=w.code,
-                        row=i,
-                    )
-                )
+                report.findings.append(AuditFinding(
+                    level=_SEVERITY_TO_LEVEL.get(w.severity, Level.WARN),
+                    scope=f"{app.name}/{pipe_name}",
+                    target=spec.table,
+                    message=f"row {i}: {w.message}",
+                    code=w.code,
+                    row=i,
+                ))
+
         if table_profiles is not None:
             for prof in table_profiles.values():
                 prof.finalize()
 
     return report
-
-
-# ---- formatting ----------------------------------------------------------
 
 
 def _fmt_num(v: float | None) -> str:
@@ -318,10 +315,7 @@ def _emit_metrics_text(report: AuditReport) -> None:
     if not report.metrics:
         return
     typer.echo()
-    typer.secho(
-        "Metrics (sampled) — sample estimates, not population",
-        bold=True,
-    )
+    typer.secho("Metrics (sampled) — sample estimates, not population", bold=True)
     for table in sorted(report.metrics):
         profiles = report.metrics[table]
         if not profiles:
@@ -329,10 +323,7 @@ def _emit_metrics_text(report: AuditReport) -> None:
         typer.echo()
         typer.secho(f"  {table}", bold=True)
         for col, p in profiles.items():
-            parts = [
-                f"rows={p.rows}",
-                f"nulls={_fmt_pct(p.nulls, p.rows)}",
-            ]
+            parts = [f"rows={p.rows}", f"nulls={_fmt_pct(p.nulls, p.rows)}"]
             if p.is_numeric:
                 parts += [
                     f"mean={_fmt_num(p.mean)}",
@@ -344,31 +335,22 @@ def _emit_metrics_text(report: AuditReport) -> None:
                 ]
             else:
                 parts.append(f"distinct={p.distinct}")
-                # top values only add signal for genuinely categorical columns
                 if p.top and 1 < p.distinct <= 10:
                     top_str = ", ".join(f"{v}={c}" for v, c in p.top)
                     parts.append(f"top: {top_str}")
             typer.echo(f"    {col:<18}  " + "  ".join(parts))
 
 
-def _emit_audit_text(
-    report: AuditReport,
-    findings: list[AuditFinding],
-    *,
-    show_all: bool,
-    per_scope: int = 10,
-) -> None:
+def _emit_audit_text(report, findings, *, show_all, per_scope=10):
     typer.echo(
         f"Audited {report.tables_scanned} table(s), "
         f"{report.rows_scanned} row(s) "
         f"(max {report.sample_per_table}/table)"
     )
-
     if findings:
         by_scope: dict[str, list[AuditFinding]] = defaultdict(list)
         for f in findings:
             by_scope[f.scope].append(f)
-
         for scope in sorted(by_scope):
             group = sorted(
                 by_scope[scope], key=lambda f: (_LEVEL_RANK[f.level], f.row or 0)
@@ -382,19 +364,16 @@ def _emit_audit_text(
                 typer.secho(f"  {label}  {f.message}{suffix}", fg=color)
             if not show_all and len(group) > per_scope:
                 typer.secho(
-                    f"  ... {len(group) - per_scope} more " f"(rerun with --show-all)",
+                    f"  ... {len(group) - per_scope} more (rerun with --show-all)",
                     dim=True,
                 )
     else:
         typer.echo()
         typer.secho("OK: no audit issues", fg="green")
-
     _emit_metrics_text(report)
-
     n_err = sum(1 for f in findings if f.level == Level.ERROR)
     n_warn = sum(1 for f in findings if f.level == Level.WARN)
     n_info = sum(1 for f in findings if f.level == Level.INFO)
-
     typer.echo()
     typer.echo("Summary")
     if n_err + n_warn == 0:
@@ -406,7 +385,6 @@ def _emit_audit_text(
             typer.secho(f"  {n_warn} warning(s)", fg="yellow")
     if n_info:
         typer.secho(f"  {n_info} info", fg="cyan")
-
     codes = Counter(f.code for f in findings if f.code)
     if codes:
         typer.echo("  most common codes:")
@@ -416,110 +394,73 @@ def _emit_audit_text(
 
 def _profile_to_json(p: ColumnProfile) -> dict[str, Any]:
     return {
-        "rows": p.rows,
-        "non_null": p.non_null,
-        "nulls": p.nulls,
+        "rows": p.rows, "non_null": p.non_null, "nulls": p.nulls,
         "null_rate": (p.nulls / p.rows) if p.rows else 0.0,
-        "distinct": p.distinct,
-        "numeric": p.is_numeric,
-        "min": p.min,
-        "max": p.max,
-        "mean": p.mean,
-        "p50": p.p50,
-        "p95": p.p95,
-        "p99": p.p99,
+        "distinct": p.distinct, "numeric": p.is_numeric,
+        "min": p.min, "max": p.max, "mean": p.mean,
+        "p50": p.p50, "p95": p.p95, "p99": p.p99,
         "top": [{"value": v, "count": c} for v, c in p.top],
     }
 
 
-def _emit_audit_json(report: AuditReport, findings: list[AuditFinding]) -> None:
+def _emit_audit_json(report, findings):
     codes = Counter(f.code for f in findings if f.code)
-    typer.echo(
-        json.dumps(
-            {
-                "summary": {
-                    "tables_scanned": report.tables_scanned,
-                    "rows_scanned": report.rows_scanned,
-                    "sample_per_table": report.sample_per_table,
-                    "errors": sum(1 for f in findings if f.level == Level.ERROR),
-                    "warnings": sum(1 for f in findings if f.level == Level.WARN),
-                    "infos": sum(1 for f in findings if f.level == Level.INFO),
-                    "top_codes": [
-                        {"code": c, "count": n} for c, n in codes.most_common()
-                    ],
-                },
-                "findings": [
-                    {
-                        "level": f.level.value,
-                        "scope": f.scope,
-                        "target": f.target,
-                        "row": f.row,
-                        "code": f.code,
-                        "message": f.message,
-                    }
-                    for f in findings
-                ],
-                "metrics": {
-                    table: {col: _profile_to_json(p) for col, p in profiles.items()}
-                    for table, profiles in report.metrics.items()
-                },
+    typer.echo(json.dumps(
+        {
+            "summary": {
+                "tables_scanned": report.tables_scanned,
+                "rows_scanned": report.rows_scanned,
+                "sample_per_table": report.sample_per_table,
+                "errors": sum(1 for f in findings if f.level == Level.ERROR),
+                "warnings": sum(1 for f in findings if f.level == Level.WARN),
+                "infos": sum(1 for f in findings if f.level == Level.INFO),
+                "top_codes": [{"code": c, "count": n} for c, n in codes.most_common()],
             },
-            indent=2,
-        )
-    )
+            "findings": [
+                {
+                    "level": f.level.value, "scope": f.scope,
+                    "target": f.target, "row": f.row,
+                    "code": f.code, "message": f.message,
+                }
+                for f in findings
+            ],
+            "metrics": {
+                table: {col: _profile_to_json(p) for col, p in profiles.items()}
+                for table, profiles in report.metrics.items()
+            },
+        },
+        indent=2,
+    ))
 
 
 @app.command("audit")
 def cmd_audit(
     entry: str,
     sample: int = typer.Option(1000, help="Max rows sampled per table"),
-    fmt: str = typer.Option(
-        "text",
-        "--format",
-        "-f",
-        help="Output format: 'text' (default) or 'json'",
-    ),
-    strict: bool = typer.Option(False, help="Exit 1 on warnings, not just errors"),
-    verbose: bool = typer.Option(False, help="Include INFO-severity findings"),
-    show_all: bool = typer.Option(
-        False, "--show-all", help="Do not truncate the per-table issue list"
-    ),
-    metrics: bool = typer.Option(
-        False,
-        "--metrics",
-        help="Profile the sampled columns: row count, null rate, and "
-        "(numeric) min/max/mean/p50/p95/p99, or (categorical) distinct "
-        "+ top-3 values. Stats are sample estimates, not population.",
-    ),
+    fmt: str = typer.Option("text", "--format", "-f"),
+    strict: bool = typer.Option(False),
+    verbose: bool = typer.Option(False),
+    show_all: bool = typer.Option(False, "--show-all"),
+    metrics: bool = typer.Option(False, "--metrics"),
 ):
-    """Sample rows and reconstruct each through `model_for_columns`.
-
-    Catches stale JSONB -- the migration check that column-diff can't see.
-    A much stronger check but requires an active DB connection and access to real data.
-
-    Exit codes: 0 = OK, 1 = errors found (or warnings with --strict),
-                2 = invalid arguments.
-    """
     _bootstrap(entry)
     warehouse = get_warehouse()
     report = _collect_audit_findings(warehouse, sample=sample, with_metrics=metrics)
-
     findings = (
         report.findings
         if verbose
         else [f for f in report.findings if f.level != Level.INFO]
     )
-
     if fmt == "text":
         _emit_audit_text(report, findings, show_all=show_all)
     elif fmt == "json":
         _emit_audit_json(report, findings)
     else:
         typer.secho(
-            f"unknown --format {fmt!r} (expected 'text' or 'json')", fg="red", err=True
+            f"unknown --format {fmt!r} (expected 'text' or 'json')",
+            fg="red", err=True,
         )
         raise typer.Exit(2)
-
     if any(f.level == Level.ERROR for f in findings):
         raise typer.Exit(1)
     if strict and any(f.level == Level.WARN for f in findings):
@@ -538,29 +479,23 @@ def cmd_backfill(
 ):
     _bootstrap(entry)
     import asyncio
+    import importlib
     from suze.warehouse.sink import BackfillSink
-    from suze.warehouse.registry import get_app
+    from suze.warehouse.registry import get_app as _get_app
 
-    app = get_app(app_name)
+    app = _get_app(app_name)
     spec = app.satellites[pipeline]
     sink = BackfillSink(get_warehouse(), spec, commit_hub=commit_hub)
-
-    import importlib
 
     mod, fn = source.split(":")
     batch = asyncio.run(getattr(importlib.import_module(mod), fn)().fetch())
 
-    total = {"written": 0, "skipped": 0, "overlaps": 0}
-
-    res = await_ = asyncio.run(
-        sink.write(batch, on_overlap=on_overlap, dry_run=dry_run)
-    )
-    total["written"] += res["written"]
-    total["skipped"] += len(res["skipped"])
-    total["overlaps"] += len(res["overlaps"])
+    res = asyncio.run(sink.write(batch, on_overlap=on_overlap, dry_run=dry_run))
     typer.echo(
         f"batch: {res['written']} written, "
         f"{len(res['skipped'])} skipped, {len(res['overlaps'])} overlaps"
     )
-
-    typer.echo(f"total: {total}")
+    typer.echo(
+        f"total: written={res['written']}, "
+        f"skipped={len(res['skipped'])}, overlaps={len(res['overlaps'])}"
+    )

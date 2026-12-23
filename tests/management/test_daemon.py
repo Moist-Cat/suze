@@ -91,7 +91,7 @@ def test_load_config_minimal(tmp_path, monkeypatch):
         backend = "suze.management.scheduler:Scheduler"
 
         [[pipelines]]
-        entry = "conftest:TEST_REQ_A"
+        entry = "tests.management.conftest:TEST_REQ_A"
     """))
 
     cfg = load_config([cfg_file])
@@ -110,14 +110,14 @@ def test_load_config_merges_multiple_files(tmp_path):
         socket = "/tmp/a.sock"
 
         [[pipelines]]
-        entry = "conftest:TEST_REQ_A"
+        entry = "tests.management.conftest:TEST_REQ_A"
     """))
     b.write_text(textwrap.dedent("""
         [daemon]
         socket_mode = "0666"
 
         [[pipelines]]
-        entry = "conftest:TEST_REQ_B"
+        entry = "tests.management.conftest:TEST_REQ_B"
     """))
 
     cfg = load_config([a, b])
@@ -132,10 +132,10 @@ def test_load_config_pipeline_ids_unique(tmp_path):
         socket = "/tmp/x.sock"
 
         [[pipelines]]
-        entry = "conftest:TEST_REQ_A"
+        entry = "tests.management.conftest:TEST_REQ_A"
 
         [[pipelines]]
-        entry = "conftest:TEST_REQ_B"
+        entry = "tests.management.conftest:TEST_REQ_B"
     """))
     cfg = load_config([cfg_file])
     ids = [e.request.request_id for e in cfg.pipelines]
@@ -155,7 +155,7 @@ def test_resolve_happy_path():
 
 
 def test_resolve_bad_spec_raises_value_error():
-    with pytest.raises(ValueError, match="module:callable"):
+    with pytest.raises(ValueError, match="module:request"):
         _resolve("no_colon_here", object)
 
 
