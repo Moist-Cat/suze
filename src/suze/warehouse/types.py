@@ -20,7 +20,7 @@ class TypeMap:
     Attributes:
         json: SQL type used for nested objects, dicts, Any, and
             list[BaseModel] (Postgres: JSONB, Databricks: STRING).
-        text: SQL type for unbounded text (used for entity_id).
+        text: SQL type for unbounded text (used for the entity's id).
         timestamp_tz: SQL type for timezone-aware timestamps
             (valid_from / valid_to / _ingested_at).
         array_of: callable mapping an element SQL type to its array

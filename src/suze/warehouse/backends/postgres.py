@@ -9,7 +9,7 @@ Performance:
     updates.
   - `backfill_upsert` overlap detection is chunked (`MAX_PARAMS // 3` rows
     per `unnest` call); `on_overlap='replace'` is a batched `DELETE …
-    WHERE (entity_id, valid_from) IN (SELECT * FROM unnest(...))`.
+    WHERE (id, valid_from) IN (SELECT * FROM unnest(...))`.
   - `fetch_current` is chunked (default 10k keys per query) to stay under
     the bind-parameter ceiling and avoid giant `IN` lists.
   - `ensure_hub_rows` uses bulk `INSERT … ON CONFLICT DO NOTHING`.
@@ -357,17 +357,17 @@ class PostgresWarehouse:
             for chunk in self._chunk(rows, _MAX_PARAMS // 3):
                 overlap_sql = sa.text(
                     f"""
-                    WITH incoming(entity_id, vf, vt) AS (
+                    WITH incoming(id, vf, vt) AS (
                         SELECT * FROM unnest(
                             :ids ::text[], :froms ::timestamptz[],
                             :tos ::timestamptz[]
                         )
                     )
-                    SELECT i.entity_id,
+                    SELECT i.id,
                            i.vf AS new_from, i.vt AS new_to,
                            f.valid_from AS old_from, f.valid_to AS old_to
                     FROM incoming i
-                    JOIN {table} f ON f.entity_id = i.entity_id
+                    JOIN {table} f ON f.id = i.id
                       AND tstzrange(f.valid_from,
                                     COALESCE(f.valid_to, 'infinity'::timestamptz))
                           && tstzrange(i.vf, i.vt)
@@ -378,7 +378,7 @@ class PostgresWarehouse:
                     for row in conn.execute(
                         overlap_sql,
                         {
-                            "ids": [r["entity_id"] for r in chunk],
+                            "ids": [r["id"] for r in chunk],
                             "froms": [r["valid_from"] for r in chunk],
                             "tos": [r["valid_to"] for r in chunk],
                         },
@@ -422,26 +422,26 @@ class PostgresWarehouse:
 
             skipped: list[str] = []
             if overlaps and on_overlap == "skip":
-                pairs = {(o["entity_id"], o["new_from"]) for o in overlaps}
+                pairs = {(o["id"], o["new_from"]) for o in overlaps}
                 skipped = [
-                    r["entity_id"] for r in rows
-                    if (r["entity_id"], r["valid_from"]) in pairs
+                    r["id"] for r in rows
+                    if (r["id"], r["valid_from"]) in pairs
                 ]
                 rows = [
                     r for r in rows
-                    if (r["entity_id"], r["valid_from"]) not in pairs
+                    if (r["id"], r["valid_from"]) not in pairs
                 ]
 
             # ---- 2. Batched DELETE for replace ----
             t = time.perf_counter()
             if overlaps and on_overlap == "replace":
-                pairs = [(o["entity_id"], o["old_from"]) for o in overlaps]
+                pairs = [(o["id"], o["old_from"]) for o in overlaps]
                 for chunk in self._chunk(pairs, _MAX_PARAMS // 2):
                     conn.execute(
                         sa.text(
                             f"""
                             DELETE FROM {table}
-                            WHERE (entity_id, valid_from) IN (
+                            WHERE (id, valid_from) IN (
                                 SELECT * FROM unnest(
                                     :ids ::text[], :froms ::timestamptz[]
                                 )
@@ -483,12 +483,12 @@ class PostgresWarehouse:
             for chunk in self._chunk(to_insert, batch):
                 stmt = sa.dialects.postgresql.insert(tbl).values(chunk)
                 stmt = stmt.on_conflict_do_update(
-                    index_elements=["entity_id", "valid_from"],
+                    index_elements=["id", "valid_from"],
                     set_={
                         **{
                             c: stmt.excluded[c]
                             for c in columns
-                            if c not in ("entity_id", "valid_from")
+                            if c not in ("id", "valid_from")
                         },
                         "_ingested_at": now,
                     },

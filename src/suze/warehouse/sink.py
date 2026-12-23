@@ -34,7 +34,7 @@ class SatelliteSink:
     """Writes one pipeline's batch to its satellite table.
 
     Invariants:
-      - every input row is normalised to a dict with `entity_id`
+      - every input row is normalised to a dict with `id`
       - `columnar_fields` flattening is applied consistently on write
         and read (via `flatten_model` / `model_for_columns`)
       - hub rows are upserted (idempotent) *only for changed entities*
@@ -95,7 +95,7 @@ class SatelliteSink:
         normalize_s = time.perf_counter() - t
 
         # ---- dedupe check -- pure set op, no DB, no per-row Pydantic ----
-        keys = [r["entity_id"] for r in prepared]
+        keys = [r["id"] for r in prepared]
         if len(keys) > len(set(keys)):
             raise ValueError(
                 "You have duplicate ids in your batch! "
@@ -116,12 +116,12 @@ class SatelliteSink:
 
         for i in range(0, len(prepared), self._DIFF_CHUNK_SIZE):
             batch = prepared[i : i + self._DIFF_CHUNK_SIZE]
-            batch_keys = [r["entity_id"] for r in batch]
+            batch_keys = [r["id"] for r in batch]
 
             t_fetch = time.perf_counter()
             current = await asyncio.to_thread(
                 self.warehouse.fetch_current,
-                self.spec.table, "entity_id", batch_keys,
+                self.spec.table, "id", batch_keys,
             )
             fetch_s += time.perf_counter() - t_fetch
             n_current += len(current)
@@ -129,7 +129,7 @@ class SatelliteSink:
             tm = self.warehouse.type_map()
             t_diff = time.perf_counter()
             for r in batch:
-                eid = r["entity_id"]
+                eid = r["id"]
                 cur = current.get(eid)
                 if cur is None:
                     changed.append(r)
@@ -148,13 +148,13 @@ class SatelliteSink:
 
                 if new != old:
                     logger.info(
-                        "entity_id=%s differs. Updating...\n%s",
+                        "id=%s differs. Updating...\n%s",
                         eid,
                         "\n".join(diff_models(old, new)),
                         extra={
                             "op": "satellite_diff",
                             "pipeline": pipeline,
-                            "entity_id": eid,
+                            "id": eid,
                         },
                     )
                     changed.append(r)
@@ -185,10 +185,10 @@ class SatelliteSink:
             )
             return data
 
-        # ---- hub: only changed entity_ids ----
+        # ---- hub: only changed ids ----
         # Unchanged rows already have a hub row; no-op inserts are pure waste.
         t = time.perf_counter()
-        changed_keys = [r["entity_id"] for r in changed]
+        changed_keys = [r["id"] for r in changed]
         await asyncio.to_thread(
             self.warehouse.ensure_hub_rows, "entities", "id", changed_keys
         )
@@ -198,7 +198,7 @@ class SatelliteSink:
         t = time.perf_counter()
         await asyncio.to_thread(
             self.warehouse.upsert,
-            self.spec.table, ["entity_id"], changed,
+            self.spec.table, ["id"], changed,
             column_types=self._column_types,
         )
         upsert_s = time.perf_counter() - t
@@ -244,7 +244,6 @@ class SatelliteSink:
             raise ValueError(
                 f"{self.spec.app}/{self.spec.name}: row missing 'id': {d!r}"
             )
-        d["entity_id"] = d.pop("id")
         return d
 
     def _check_health_once(self):
@@ -274,7 +273,7 @@ class BackfillSink:
     Invariants (deliberately disjoint from SatelliteSink):
       - every row carries explicit `valid_from` AND `valid_to`
       - NEVER touches rows with `valid_to IS NULL` (live current)
-      - idempotent on (entity_id, valid_from) — re-run replaces
+      - idempotent on (id, valid_from) — re-run replaces
       - overlaps with existing rows are a hard error by default
       - hub rows are added only after every batch succeeds (commit_hub=True)
     """
@@ -326,7 +325,7 @@ class BackfillSink:
         if self.commit_hub and not dry_run:
             t = time.perf_counter()
             skipped = set(result.get("skipped") or [])
-            keys = [r["entity_id"] for r in prepared if r["entity_id"] not in skipped]
+            keys = [r["id"] for r in prepared if r["id"] not in skipped]
             if keys:
                 await asyncio.to_thread(
                     self.warehouse.ensure_hub_rows, "entities", "id", keys
@@ -367,12 +366,9 @@ class BackfillSink:
         payload = {k: v for k, v in row.items() if k not in period}
 
         # validate the payload, then use the
-        # validated + flattened form. The perf version created `instance`
-        # but discarded it and used row.copy() — so `columnar_fields` never
-        # took effect on backfill.
+        # validated + flattened form.
         instance = self.spec.model.model_validate(payload)
         d = flatten_model(instance, columnar_fields=self.spec.columnar_fields)
-        d["entity_id"] = d.pop("id")
         d.update(period)
         return d
 

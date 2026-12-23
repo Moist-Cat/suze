@@ -63,7 +63,7 @@ def build_view_sql(owner_app, view: ViewSpec) -> str:
         jt = "JOIN" if (app_name, pipe_name) in required else "LEFT JOIN"
         from_parts.append(
             f"{jt} {spec.table} s_{app_name}_{pipe_name} "
-            f"ON s_{app_name}_{pipe_name}.entity_id = e.id "
+            f"ON s_{app_name}_{pipe_name}.id = e.id "
             f"AND s_{app_name}_{pipe_name}.valid_to IS NULL "
             f"AND s_{app_name}_{pipe_name}.quarantined IS false"
         )

@@ -441,23 +441,23 @@ class DatabricksWarehouse:
         for chunk in self._chunk(rows, _MAX_VALUES_ROWS // 3):
             incoming_values = self._values_clause(
                 [
-                    (r["entity_id"], r["valid_from"], r["valid_to"])
+                    (r["id"], r["valid_from"], r["valid_to"])
                     for r in chunk
                 ],
                 column_types={
-                    "entity_id": column_types.get("entity_id", self._tm.text),
+                    "id": column_types.get("id", self._tm.text),
                     "vf": "TIMESTAMP_LTZ",
                     "vt": "TIMESTAMP_LTZ",
                 },
-                columns=["entity_id", "vf", "vt"],
+                columns=["id", "vf", "vt"],
             )
             overlap_sql = f"""
-                SELECT i.entity_id,
+                SELECT i.id,
                        i.vf AS new_from, i.vt AS new_to,
                        f.valid_from AS old_from, f.valid_to AS old_to
-                FROM (VALUES {incoming_values}) AS i(entity_id, vf, vt)
+                FROM (VALUES {incoming_values}) AS i(id, vf, vt)
                 JOIN {table} f
-                  ON f.entity_id = i.entity_id
+                  ON f.id = i.id
                  AND f.valid_from < COALESCE(i.vt, {sentinel})
                  AND COALESCE(f.valid_to, {sentinel}) > i.vf
             """
@@ -499,14 +499,14 @@ class DatabricksWarehouse:
 
         skipped: list[str] = []
         if overlaps and on_overlap == "skip":
-            pairs = {(o["entity_id"], o["new_from"]) for o in overlaps}
+            pairs = {(o["id"], o["new_from"]) for o in overlaps}
             skipped = [
-                r["entity_id"] for r in rows
-                if (r["entity_id"], r["valid_from"]) in pairs
+                r["id"] for r in rows
+                if (r["id"], r["valid_from"]) in pairs
             ]
             rows = [
                 r for r in rows
-                if (r["entity_id"], r["valid_from"]) not in pairs
+                if (r["id"], r["valid_from"]) not in pairs
             ]
 
         # ---- 2. Batched DELETE for replace ----
@@ -515,12 +515,12 @@ class DatabricksWarehouse:
         # reliably supported on Delta.
         t = time.perf_counter()
         if overlaps and on_overlap == "replace":
-            pairs = [(o["entity_id"], o["old_from"]) for o in overlaps]
+            pairs = [(o["id"], o["old_from"]) for o in overlaps]
             for chunk in self._chunk(pairs, _MAX_VALUES_ROWS // 2):
                 values = self._values_clause(
                     chunk,
                     column_types={
-                        "id": column_types.get("entity_id", self._tm.text),
+                        "id": column_types.get("id", self._tm.text),
                         "vf": "TIMESTAMP_LTZ",
                     },
                     columns=["id", "vf"],
@@ -529,7 +529,7 @@ class DatabricksWarehouse:
                     DELETE FROM {table}
                     WHERE EXISTS (
                         SELECT 1 FROM (VALUES {values}) AS v(id, vf)
-                        WHERE {table}.entity_id = v.id
+                        WHERE {table}.id = v.id
                           AND {table}.valid_from = v.vf
                     )
                 """)
@@ -558,7 +558,7 @@ class DatabricksWarehouse:
         to_insert = [{**r, "_ingested_at": now} for r in rows]
         insert_cols = list(to_insert[0].keys())
         update_cols = [
-            c for c in insert_cols if c not in ("entity_id", "valid_from")
+            c for c in insert_cols if c not in ("id", "valid_from")
         ]
         set_clause = ", ".join(f"{c} = s.{c}" for c in update_cols)
         insert_vals = ", ".join(f"s.{c}" for c in insert_cols)
@@ -572,7 +572,7 @@ class DatabricksWarehouse:
             merge_sql = f"""
                 MERGE INTO {table} t
                 USING (SELECT * FRM VALUES {values} AS v({', '.join(insert_cols)})) as s
-                ON t.entity_id = s.entity_id AND t.valid_from = s.valid_from
+                ON t.id = s.id AND t.valid_from = s.valid_from
                 WHEN MATCHED THEN UPDATE SET {set_clause}
                 WHEN NOT MATCHED THEN INSERT ({', '.join(insert_cols)})
                      VALUES ({insert_vals})

@@ -48,7 +48,7 @@ def plan(
             actions.append(CreateTable(
                 table=spec.table,
                 columns=desired,
-                primary_key=["entity_id", "valid_from"],
+                primary_key=["id", "valid_from"],
             ))
             continue
 

@@ -6,7 +6,7 @@ from suze.warehouse.core import CoreItem
 from suze.warehouse.sink import LazySink
 
 RESERVED_WAREHOUSE_FIELDS = {
-    "entity_id", "valid_from", "valid_to", "_ingested_at",
+    "valid_from", "valid_to", "_ingested_at",
 }
 
 @dataclass
@@ -74,14 +74,14 @@ class Application:
 
         # Fields the warehouse adds to every satellite table are reserved:
         # a user-defined field with one of these names would collide with
-        # the metadata columns when add_metadata renames `id` -> `entity_id`.
+        # the metadata columns add_metadata appends.
         reserved_overlap = (
             set(model.model_fields.keys()) & RESERVED_WAREHOUSE_FIELDS
         )
         if reserved_overlap:
             raise ValueError(
                 f"{self.name}/{name}: fields {sorted(reserved_overlap)} are "
-                f"reserved for warehouse metadata (entity_id, valid_from, "
+                f"reserved for warehouse metadata (valid_from, "
                 f"valid_to, _ingested_at). Rename or remove them."
             )
 
