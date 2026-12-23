@@ -302,7 +302,7 @@ class DatabricksWarehouse:
             )
             self.execute(f"""
                 MERGE INTO {table} t
-                USING (VALUES {values}) AS s({key})
+                USING (SELECT * FROM VALUES {values} AS v({key})) as s
                 ON t.{key} = s.{key}
                 WHEN NOT MATCHED THEN INSERT ({key}) VALUES (s.{key})
             """)
@@ -364,7 +364,7 @@ class DatabricksWarehouse:
             )
             close_sql = f"""
                 MERGE INTO {table} t
-                USING (VALUES {pk_values}) AS s({', '.join(primary_key)})
+                USING (SELECT * FROM VALUES {pk_values} AS v({', '.join(primary_key)})) as s
                 ON {' AND '.join(f't.{c} = s.{c}' for c in primary_key)}
                    AND t.valid_to IS NULL
                 WHEN MATCHED THEN UPDATE SET valid_to = {self._format(now, None)}
@@ -571,7 +571,7 @@ class DatabricksWarehouse:
             )
             merge_sql = f"""
                 MERGE INTO {table} t
-                USING (VALUES {values}) AS s({', '.join(insert_cols)})
+                USING (SELECT * FRM VALUES {values} AS v({', '.join(insert_cols)})) as s
                 ON t.entity_id = s.entity_id AND t.valid_from = s.valid_from
                 WHEN MATCHED THEN UPDATE SET {set_clause}
                 WHEN NOT MATCHED THEN INSERT ({', '.join(insert_cols)})

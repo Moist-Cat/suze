@@ -43,7 +43,11 @@ class Coordinator(Protocol):
     # registration — `request` is handed over once; backends that can't use
     # it (remote) may ignore it if the daemon registers independently.
     async def add(
-        self, pipeline_id: str, request: DataRequest, **config: Any
+        self,
+        pipeline_id: str,
+        request: DataRequest,
+        partition: "PartitionConfig | None" = None,
+        **config: Any,
     ) -> None: ...
     async def remove(self, pipeline_id: str) -> None: ...
 

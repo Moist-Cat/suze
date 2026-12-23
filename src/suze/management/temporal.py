@@ -6,6 +6,14 @@ pipeline, targeting its own task queue. When the schedule fires, Temporal
 starts `RunPipelineWorkflow` on the machine's worker; the workflow runs
 `run_pipeline` activity, which calls `manager.start_pipeline(pid)`.
 
+Schedules are kept in sync with the server's pipeline registry:
+  * `add` upserts (creates or updates) the schedule, so edits take effect.
+  * `remove` deletes the schedule and clears local state.
+  * `reconcile(pipelines)` performs a full authoritative sync (add/update/
+    remove + prune orphan schedules).
+  * `start` reconciles against `manager.pipelines` and prunes stale
+    schedules left behind by previous runs or offline config deletions.
+
 Config ([coordinator]):
     backend    = "suze.management.temporal:TemporalCoordinator"
     address    = "localhost:7233"
@@ -140,10 +148,19 @@ class TemporalCoordinator:
         self._worker_task = asyncio.create_task(
             self._worker.run(), name="TemporalWorker"
         )
-        # Flush any pipelines added before start (not the normal path; add
-        # after start creates schedules immediately).
+
+        # Flush pipelines registered before start (create or update schedules).
         for pid, cfg in list(self._pipelines.items()):
-            await self._ensure_schedule(pid, cfg)
+            await self._upsert_schedule(pid, cfg)
+
+        # Reconcile against the server's authoritative pipeline set: remove
+        # schedules that no longer correspond to a known pipeline (e.g.
+        # deleted from config while the daemon was down, or leftover from a
+        # previous process).
+        known = set(self._pipelines) | set(self.manager.pipelines)
+        if known:
+            await self._prune_orphans(known)
+
         logger.info(
             "Temporal ready: address=%s namespace=%s task_queue=%s",
             self.address,
@@ -170,20 +187,43 @@ class TemporalCoordinator:
 
     async def add(self, pipeline_id: str, **config: Any) -> None:
         self._pipelines[pipeline_id] = config
-        self._enabled[pipeline_id] = True
-        self._last_status[pipeline_id] = None
+        self._enabled.setdefault(pipeline_id, True)
+        self._last_status.setdefault(pipeline_id, None)
         self._timeouts[pipeline_id] = config.get("timeout_seconds")
         if self._client is not None:
-            await self._ensure_schedule(pipeline_id, config)
+            # Always upsert: an edited pipeline's schedule must reflect the
+            # new trigger/cron/interval/timeout rather than the stale one.
+            await self._upsert_schedule(pipeline_id, config)
 
     async def remove(self, pipeline_id: str) -> None:
         self._pipelines.pop(pipeline_id, None)
+        self._enabled.pop(pipeline_id, None)
+        self._last_status.pop(pipeline_id, None)
+        self._timeouts.pop(pipeline_id, None)
         self._schedules.pop(pipeline_id, None)
+        if self._client is None:
+            # Nothing to delete yet; start()/reconcile() will prune it.
+            return
+        try:
+            await self._client.get_schedule_handle(f"suze-{pipeline_id}").delete()
+        except Exception as e:
+            logger.warning("delete schedule %s failed: %s", pipeline_id, e)
+
+    async def reconcile(self, pipelines: dict[str, dict[str, Any]]) -> None:
+        """Authoritative sync against the server's pipeline set.
+
+        * Pipelines in `pipelines` are added or updated (schedule upserted).
+        * Pipelines tracked locally but absent are removed.
+        * Any orphan schedules in Temporal (not in `pipelines`) are pruned.
+        """
+        incoming = dict(pipelines)
+        for pid in list(self._pipelines):
+            if pid not in incoming:
+                await self.remove(pid)
+        for pid, cfg in incoming.items():
+            await self.add(pid, **cfg)
         if self._client is not None:
-            try:
-                await self._client.get_schedule_handle(f"suze-{pipeline_id}").delete()
-            except Exception as e:
-                logger.warning("delete schedule %s failed: %s", pipeline_id, e)
+            await self._prune_orphans(set(incoming))
 
     # ---- control ----
 
@@ -195,22 +235,30 @@ class TemporalCoordinator:
             RunPipelineWorkflow.run,
             pipeline_id,
             id=f"suze-manual-{pipeline_id}-{uuid.uuid4().hex[:8]}",
-            task_timeout=timedelta(seconds=timeout),
+            task_timeout=(
+                timedelta(seconds=timeout) if timeout is not None else None
+            ),
             task_queue=self.task_queue,
         )
         return await handle.result()
 
     async def set_enabled(self, pipeline_id: str, enabled: bool) -> None:
         self._enabled[pipeline_id] = enabled
-        if self._client is not None:
+        await self._apply_enabled(pipeline_id, enabled)
+
+    async def _apply_enabled(self, pipeline_id: str, enabled: bool) -> None:
+        if self._client is None:
+            return
+        handle = self._schedules.get(pipeline_id)
+        if handle is None:
             handle = self._client.get_schedule_handle(f"suze-{pipeline_id}")
-            try:
-                if enabled:
-                    await handle.resume()
-                else:
-                    await handle.pause()
-            except Exception as e:
-                logger.warning("set_enabled %s failed: %s", pipeline_id, e)
+        try:
+            if enabled:
+                await handle.resume()
+            else:
+                await handle.pause()
+        except Exception as e:
+            logger.warning("set_enabled %s failed: %s", pipeline_id, e)
 
     # ---- introspection ----
 
@@ -242,11 +290,86 @@ class TemporalCoordinator:
 
     # ---- internals ----
 
-    async def _ensure_schedule(self, pipeline_id: str, config: dict) -> None:
+    async def _upsert_schedule(self, pipeline_id: str, config: dict) -> None:
         assert self._client is not None
         schedule_id = f"suze-{pipeline_id}"
+        schedule = self._build_schedule(pipeline_id, config)
+        try:
+            handle = await self._client.create_schedule(schedule_id, schedule)
+        except Exception as e:
+            if "already" not in str(e).lower():
+                raise
+            handle = self._client.get_schedule_handle(schedule_id)
+            try:
+                await self._update_schedule(handle, schedule)
+                logger.info("schedule %s updated in place", schedule_id)
+            except Exception as ue:
+                logger.warning(
+                    "update schedule %s failed: %s; recreating",
+                    schedule_id,
+                    ue,
+                )
+                try:
+                    await handle.delete()
+                except Exception:
+                    pass
+                handle = await self._client.create_schedule(schedule_id, schedule)
+        self._schedules[pipeline_id] = handle
+        # Preserve an explicit pause across updates/recreates.
+        if not self._enabled.get(pipeline_id, True):
+            try:
+                await handle.pause()
+            except Exception:
+                pass
+
+    @staticmethod
+    async def _update_schedule(handle: ScheduleHandle, schedule: Schedule) -> None:
+        def _apply(update):
+            # Recent SDKs pass a ScheduleUpdate with a `.schedule` field;
+            # older ones pass the Schedule directly.
+            if hasattr(update, "schedule"):
+                update.schedule = schedule
+                return update
+            return schedule
+
+        await handle.update(_apply)
+
+    async def _prune_orphans(self, known_ids: set[str]) -> None:
+        """Delete `suze-*` schedules not in `known_ids` for this task queue."""
+        assert self._client is not None
+        try:
+            async for desc in self._client.list_schedules():
+                sid = desc.id
+                if not sid.startswith("suze-"):
+                    continue
+                pid = sid[len("suze-"):]
+                if pid in known_ids:
+                    continue
+                try:
+                    handle = self._client.get_schedule_handle(sid)
+                    full = await handle.describe()
+                    action = full.schedule.action
+                    tq = getattr(action, "task_queue", None)
+                    if tq != self.task_queue:
+                        # Belongs to another machine's task queue; leave it.
+                        continue
+                    await handle.delete()
+                    logger.info("pruned orphan schedule %s", sid)
+                except Exception as e:
+                    logger.warning("failed to prune schedule %s: %s", sid, e)
+                    continue
+                self._schedules.pop(pid, None)
+                self._pipelines.pop(pid, None)
+                self._enabled.pop(pid, None)
+                self._last_status.pop(pid, None)
+                self._timeouts.pop(pid, None)
+        except Exception as e:
+            logger.warning("list_schedules failed: %s", e)
+
+    def _build_schedule(self, pipeline_id: str, config: dict) -> Schedule:
+        schedule_id = f"suze-{pipeline_id}"
         timeout = config.get("timeout_seconds")
-        schedule = Schedule(
+        return Schedule(
             action=ScheduleActionStartWorkflow(
                 RunPipelineWorkflow.run,
                 args=[pipeline_id, timeout],
@@ -254,17 +377,8 @@ class TemporalCoordinator:
                 task_queue=self.task_queue,
             ),
             spec=self._build_spec(config),
-            policy=SchedulePolicy(ScheduleOverlapPolicy(ScheduleOverlapPolicy.SKIP)),
+            policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP),
         )
-        try:
-            handle = await self._client.create_schedule(schedule_id, schedule)
-        except Exception as e:
-            if "already" in str(e).lower():
-                handle = self._client.get_schedule_handle(schedule_id)
-                logger.info("schedule %s already exists; reusing", schedule_id)
-            else:
-                raise
-        self._schedules[pipeline_id] = handle
 
     @staticmethod
     def _build_spec(config: dict) -> ScheduleSpec:

@@ -38,7 +38,7 @@ root_name = root_registry.root(
 )
 instance_name = root_name.derive("instance", "runtime-object")
 
-configs = root_name.derive("configs", "module")
+configs = root_name.derive("config", "module")
 debug_var = configs.derive("debug", "variable")
 disable_var = configs.derive("disabletelemetry", "variable")
 cachedir_var = configs.derive("cachedir", "variable")

@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from suze.meta.log import get_logger
 from suze.warehouse.construct import columns_for_model
-from suze.warehouse.reconstruct import flatten_model
+from suze.warehouse.reconstruct import flatten_model, model_for_columns
 from suze.warehouse.utils import add_metadata, strip_metadata, diff_models
 
 logger = get_logger("suze.warehouse.sink")
@@ -56,16 +56,10 @@ class SatelliteSink:
         self,
         warehouse,
         spec: "SatelliteSpec",
-        sort_fields=None,
-        ignore_fields=None,
     ):
         self.warehouse = warehouse
         self.spec = spec
         self._health_checked = False
-
-        self.sort_fields = list(sort_fields or [])
-        self.sort_fields.append(("warnings", lambda i: i["code"]))
-        self.ignore_fields = list(ignore_fields or [])
 
         # Precompute column types once — passed to `warehouse.upsert` so
         # backends that need the target type (Databricks) format values
@@ -132,6 +126,7 @@ class SatelliteSink:
             fetch_s += time.perf_counter() - t_fetch
             n_current += len(current)
 
+            tm = self.warehouse.type_map()
             t_diff = time.perf_counter()
             for r in batch:
                 eid = r["entity_id"]
@@ -141,20 +136,15 @@ class SatelliteSink:
                     n_new += 1
                     continue
 
-                d_new = strip_metadata(r)
-                d_old = strip_metadata(cur)
+                new = model_for_columns(
+                    self.spec.model, r,
+                    type_map=tm, columnar_fields=self.spec.columnar_fields,
+                )
+                old = model_for_columns(
+                    self.spec.model, cur,
+                    type_map=tm, columnar_fields=self.spec.columnar_fields,
+                )
 
-                for field, key in self.sort_fields:
-                    if d_new.get(field) is not None:
-                        d_new[field].sort(key=key)
-                    if d_old.get(field) is not None:
-                        d_old[field].sort(key=key)
-                for field in self.ignore_fields:
-                    d_new.pop(field, None)
-                    d_old.pop(field, None)
-
-                new = self.spec.model(**d_new)
-                old = self.spec.model(**d_old)
 
                 if new != old:
                     logger.info(

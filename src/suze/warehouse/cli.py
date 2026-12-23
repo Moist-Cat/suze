@@ -270,6 +270,7 @@ def _collect_audit_findings(
             try:
                 record = model_for_columns(
                     spec.model, stripped,
+                    type_map=warehouse.type_map(),
                     columnar_fields=spec.columnar_fields,
                 )
             except ColumnDecodingError as e:

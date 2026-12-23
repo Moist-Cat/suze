@@ -27,6 +27,11 @@ class CoreItem(BaseModel):
             v.__check__ for v in cls.__dict__.values() if hasattr(v, "__check__")
         )
 
+    def model_post_init(self, __context) -> None:
+        # Canonical order so model equality is order-insensitive for
+        # list-typed fields. Idempotent on rows already stored sorted.
+        self.warnings.sort(key=lambda w: w.code)
+
     @model_validator(mode="after")
     def _run_checks(self):
         codes = set()
