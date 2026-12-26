@@ -1,15 +1,12 @@
 [project]
 name = "suze"
 version = "0.1.0"
-description = "All-in-one data orchestrator. Build I/O bound pipelines that are safe to run twice."
+description = "All-in-one orchestrator. Build I/O bound pipelines that are safe to run twice."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [
-    {name = "Suze Contributors", email = "contributors@suze.example.com"}
-]
-maintainers = [
-    {name = "Suze Maintainers", email = "maintainers@suze.example.com"}
+    {name = "Moist-Cat", email = "moistanonpy@gmail.com"}
 ]
 keywords = [
     "etl",
@@ -18,7 +15,8 @@ keywords = [
     "orchestration",
     "async",
     "web-scraping",
-    "data-processing"
+    "data-processing",
+    "data-engineering"
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -50,22 +48,27 @@ schedulers = [
 warehouse = [
     "sqlalchemy",
     "psycopg",
+    "databricks-sql-connector"
+]
+http = [
+    "aiohttp",
+    "selectolax",
+]
+files = [
+    "aiofiles",
 ]
 test = [
     "pytest",
     "pytest-asyncio",
     "hypothesis",
 ]
+all = [
+    "moist-suze[http,files,warehouse,schedulers]",
+]
 
 
 [project.urls]
-Homepage = "https://github.com/suze/suze"
-Repository = "https://github.com/suze/suze"
-Documentation = "https://suze.readthedocs.io"
-Changelog = "https://github.com/suze/suze/blob/main/CHANGELOG.md"
-Issues = "https://github.com/suze/suze/issues"
-Discussions = "https://github.com/suze/suze/discussions"
-Security = "https://github.com/suze/suze/security/policy"
+Repository = "https://github.com/Moist-Cat/suze"
 
 [project.scripts]
 suze = "suze.cli:main"
@@ -75,4 +78,4 @@ package-dir = {"" = "src"}
 packages = {find = {where = ["src"]}}
 
 [tool.pytest.ini_options]
-asyncio_default_fixture_scope = "function"
+asyncio_default_fixture_loop_scope = "function"

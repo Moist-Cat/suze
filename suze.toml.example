@@ -1,0 +1,20 @@
+[coordinator]
+backend = "suze.management.backends.scheduler:Scheduler"
+total_credits = 4
+
+[daemon]
+socket = "/tmp/suze.sock"
+pidfile = "/tmp/suze.pid"
+socket_mode = "0600"
+
+[[pipelines]]
+entry = "myapp.pipelines:make_prices_request"
+trigger = "cron"
+cron = "0 */1 * * *"
+timeout_seconds = 300
+
+[[pipelines]]
+entry = "myapp.pipelines:make_report_request"
+trigger = "cron"
+cron = "0 9 * * *"
+cost = 2

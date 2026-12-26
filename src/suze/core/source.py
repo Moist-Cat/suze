@@ -415,7 +415,12 @@ class DataSource(ABC):
             # and dependencies, and operations are done in-memory
             if inspect.iscoroutinefunction(func):
                 raise ValueError(f"({func}) async functions are not allowed outside load/sink")
-            result = func(data, dependencies, **kwargs)
+            parameters = inspect.signature(func).parameters
+
+            if len(parameters) == 1:
+                result = func(data)
+            else:
+                result = func(data, dependencies, **kwargs)
 
         # Record stage metrics
         stage_time = time.time() - stage_start
@@ -907,7 +912,6 @@ class WebDataSource(DataSource):
     - Connection pooling and session management
     - Automatic retry and timeout handling
     - Configurable rate limiting
-    - Persistent caching (FileCache by default)
     - HTML content parsing support
 
     You typically want to download the entire content and parse it in

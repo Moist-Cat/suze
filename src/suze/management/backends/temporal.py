@@ -161,9 +161,7 @@ def _make_activity(coordinator: "TemporalCoordinator"):
         if state.status in (PipelineStatus.FAILED, PipelineStatus.CANCELLED):
             tail = manager.request_map.get(state.tail_request_id)
             if tail is None:
-                raise RuntimeError(
-                    f"cannot reset {pipeline_id}: tail request missing"
-                )
+                raise RuntimeError(f"cannot reset {pipeline_id}: tail request missing")
             manager.register_pipeline(tail)
             state = manager.pipelines[pipeline_id]
 
@@ -312,9 +310,7 @@ class TemporalCoordinator:
             activities=[self._activity_def],
             max_concurrent_activities=self._max_concurrent_activities,
         )
-        task = asyncio.create_task(
-            worker.run(), name=f"TemporalWorker-{task_queue}"
-        )
+        task = asyncio.create_task(worker.run(), name=f"TemporalWorker-{task_queue}")
         self._workers[task_queue] = worker
         self._worker_tasks[task_queue] = task
         logger.info("started worker for queue %s", task_queue)
@@ -340,7 +336,9 @@ class TemporalCoordinator:
                 "does not serve (served=%s). The schedule will be created "
                 "but no worker on this daemon will poll it. Deploy a "
                 "daemon with that queue in task_queues, or fix the config.",
-                pipeline_id, tq, sorted(self._served_queues),
+                pipeline_id,
+                tq,
+                sorted(self._served_queues),
             )
 
         if self._client is not None:
@@ -435,9 +433,7 @@ class TemporalCoordinator:
             timeout,
             retry_cfg,
             id=f"suze-manual-{pipeline_id}-{uuid.uuid4().hex[:8]}",
-            task_timeout=(
-                timedelta(seconds=timeout) if timeout is not None else None
-            ),
+            task_timeout=(timedelta(seconds=timeout) if timeout is not None else None),
             task_queue=tq,
         )
         return await handle.result()
@@ -484,9 +480,7 @@ class TemporalCoordinator:
             out[parent] = {
                 "shards": len(shards),
                 "enabled": all(enableds),
-                "last_status": {
-                    s: self._last_status.get(s) for s in sorted(shards)
-                },
+                "last_status": {s: self._last_status.get(s) for s in sorted(shards)},
                 "aggregate": self._aggregate_status(statuses),
             }
         return out
@@ -564,7 +558,8 @@ class TemporalCoordinator:
             except Exception as ue:
                 logger.warning(
                     "update schedule %s failed: %s; recreating",
-                    schedule_id, ue,
+                    schedule_id,
+                    ue,
                 )
                 try:
                     await handle.delete()
@@ -597,7 +592,7 @@ class TemporalCoordinator:
                 sid = desc.id
                 if not sid.startswith("suze-"):
                     continue
-                pid = sid[len("suze-"):]
+                pid = sid[len("suze-") :]
                 if pid in known_ids:
                     continue
                 try:
