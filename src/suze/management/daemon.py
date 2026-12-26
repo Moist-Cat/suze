@@ -12,6 +12,7 @@ Lifecycle:
 
 import asyncio
 import errno
+import importlib
 import fcntl
 import json
 import os
@@ -30,7 +31,6 @@ except ImportError:
     import tomli as tomllib  # type: ignore
 
 from suze.management.manage import PipelineManager
-from suze.management.scheduler import Scheduler, Trigger
 from suze.management.protocol import (
     encode,
     decode,
@@ -41,6 +41,7 @@ from suze.management.protocol import (
     COORDINATOR_FIELDS,
     Coordinator,
 )
+from suze.core.partition import Partitioner
 from suze.management.client import default_socket
 from suze.core.request import DataRequest
 from suze.meta.log import get_logger
@@ -48,13 +49,15 @@ from suze.meta.view import render
 
 logger = get_logger("daemon")
 
+# TODO split this file
+
 
 # ---------- config ----------
 
 
 @dataclass
 class CoordinatorConfig:
-    backend: object = Scheduler
+    backend: object
     config: dict = field(default_factory=dict)
 
 
@@ -64,14 +67,14 @@ class DaemonConfig:
     pidfile: Path
     socket_mode: int
     coordinator_config: CoordinatorConfig
-    max_retained_pipelines: int
     report_interval: int
-    pipelines: List["PipelineEntry"]
+    pipelines: List["PipelineConfig"]
 
 
 @dataclass
-class PipelineEntry:
+class PipelineConfig:
     request: DataRequest
+    partition: dict
     config: dict
 
 
@@ -79,14 +82,15 @@ def _resolve(spec: str, cls):
     if ":" not in spec:
         raise ValueError(f"factory {spec!r} must be 'module:request'")
     mod_name, name = spec.split(":", 1)
-    import importlib
 
     mod = importlib.import_module(mod_name)
     obj = getattr(mod, name)
-    if not isinstance(obj, cls):
-        raise TypeError(
-            f"{spec!r} should be a {cls.__name__}, " f"got {type(obj).__name__}"
-        )
+    msg = f"{spec!r} should be a {cls.__name__}, got {type(obj).__name__}"
+    if isinstance(obj, type):
+        if not issubclass(obj, cls):
+            raise TypeError(msg)
+    elif not isinstance(obj, cls):
+        raise TypeError(msg)
     return obj
 
 
@@ -112,7 +116,7 @@ def load_config(paths: List[Path]) -> DaemonConfig:
 
     daemon = merged.get("daemon", {})
     coordinator = merged.get("coordinator", {})
-    spec = coordinator.pop("backend", "suze.management.scheduler:Scheduler")
+    spec = coordinator.pop("backend", "suze.management.backends.scheduler:Scheduler")
     scheduler_backend = _resolve_backend(spec)
 
     socket_path = Path(daemon.get("socket", default_socket()))
@@ -120,12 +124,14 @@ def load_config(paths: List[Path]) -> DaemonConfig:
         os.environ.get("SUZE_PIDFILE", daemon.get("pidfile", str(socket_path) + ".pid"))
     )
 
-    entries: List[PipelineEntry] = []
+    entries: List[PipelineConfig] = []
     for raw in merged["pipelines"]:
         entry = _resolve_entry(raw.pop("entry"))
+        partition = raw.pop("partition", {})
         entries.append(
-            PipelineEntry(
+            PipelineConfig(
                 request=entry,
+                partition=Partitioner(**partition),
                 config=raw,
             )
         )
@@ -135,7 +141,6 @@ def load_config(paths: List[Path]) -> DaemonConfig:
         pidfile=pidfile,
         socket_mode=int(daemon.get("socket_mode", "0600"), 8),
         coordinator_config=CoordinatorConfig(scheduler_backend, coordinator),
-        max_retained_pipelines=int(daemon.get("max_retained_pipelines", 100)),
         report_interval=int(daemon.get("report_interval", 0)),
         pipelines=entries,
     )
@@ -212,6 +217,20 @@ class Daemon:
         self._start_time = time.time()
         # R3: tests opt out of signal handlers
         self._install_signals = install_signals
+
+        # register the pipelines before `serve`
+        # so we can handle them if the server
+        # sends us a taks before `add`
+        #
+        # Shards share config params
+        # beware of drift when increading/decreasing batch size
+        self.shard_config = {}
+        for entry in self.cfg.pipelines:
+            partitioner = entry.partition
+            partitions = partitioner.plan(entry.request)
+            for partition in partitions:
+                pipeline_id = self.manager.register_pipeline(partition.request)
+                self.shard_config[pipeline_id] = entry.config
 
     # ----- lifecycle -----
 
@@ -409,11 +428,11 @@ class Daemon:
         }
 
     async def _cmd_enable(self, pipeline_id: str) -> dict:
-        self.coordinator.set_enabled(pipeline_id, True)
+        await self.coordinator.set_enabled(pipeline_id, True)
         return {"enabled": pipeline_id}
 
     async def _cmd_disable(self, pipeline_id: str) -> dict:
-        self.coordinator.set_enabled(pipeline_id, False)
+        await self.coordinator.set_enabled(pipeline_id, False)
         return {"disabled": pipeline_id}
 
     async def _cmd_report(self) -> dict:
@@ -426,12 +445,8 @@ class Daemon:
     # ----- scheduler integration -----
 
     async def _register_pipelines(self) -> None:
-        for entry in self.cfg.pipelines:
-            pipeline_id = self.manager.register_pipeline(entry.request)
-            await self.coordinator.add(
-                pipeline_id=pipeline_id,
-                **entry.config,
-            )
+        for pipeline_id, config in self.shard_config.items():
+            await self.coordinator.add(pipeline_id=pipeline_id, **config)
 
     # ----- reporting -----
     def _pipeline_summaries(self) -> dict:

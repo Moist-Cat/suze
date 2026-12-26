@@ -16,5 +16,6 @@ metadata_*
 NOTE
 cache
 logs
+htmlcov
 
 src/suze.egg-info

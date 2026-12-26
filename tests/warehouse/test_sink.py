@@ -42,7 +42,7 @@ def test_normalize_dict_row(app_with_sat):
     _seed_table(wh, spec)
     sink = SatelliteSink(wh, spec)
     d = sink._normalize({"id": "1", "count": 5, "label": "hi"})
-    assert d["entity_id"] == "1"
+    assert d["id"] == "1"
     assert d["count"] == 5
     assert d["label"] == "hi"
 
@@ -54,7 +54,7 @@ def test_normalize_pydantic_row(app_with_sat):
     sink = SatelliteSink(wh, spec)
     row = SimpleSat(id="1", count=5, label="hi")
     d = sink._normalize(row)
-    assert d["entity_id"] == "1"
+    assert d["id"] == "1"
 
 
 def test_normalize_missing_id_raises(app_with_sat):
@@ -229,7 +229,7 @@ def test_backfill_prepare_strips_period(app_with_sat):
     )
     assert d["valid_from"] == "t0"
     assert d["valid_to"] == "t1"
-    assert d["entity_id"] == "1"
+    assert d["id"] == "1"
 
 
 def test_backfill_empty_rows_returns_zero(app_with_sat):

@@ -18,6 +18,7 @@ from suze.meta.observe import get_observer
 # events. No stage machinery.
 # ---------------------------------------------------------------------------
 
+
 class TinySource:
     """Minimal DataSource double: no stages, no rate limiting.
 
@@ -80,6 +81,7 @@ def fake_scheduler(monkeypatch):
 # ---------------------------------------------------------------------------
 # Real Unix-socket end-to-end helper
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def unix_socket_path(tmp_path):

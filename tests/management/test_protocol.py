@@ -84,9 +84,14 @@ def test_coordinator_protocol_runtime_checkable():
         async def remove(self, *a, **k): ...
         async def request_run(self, *a, **k): ...
         async def set_enabled(self, *a, **k): ...
-        def summaries(self): return {}
-        def report(self): return {}
-        def entry_report(self, *a, **k): return {}
+        def summaries(self):
+            return {}
+
+        def report(self):
+            return {}
+
+        def entry_report(self, *a, **k):
+            return {}
 
     assert isinstance(Fake(), Coordinator)
 

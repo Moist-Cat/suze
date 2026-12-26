@@ -24,10 +24,12 @@ def _is_subsequence(sub, seq):
 
 SOURCE_STAGES = ["a", "b", "c"]
 
-_ALL_REQUEST_STAGES = list(itertools.chain.from_iterable(
-    itertools.permutations(SOURCE_STAGES, r)
-    for r in range(1, len(SOURCE_STAGES) + 1)
-))
+_ALL_REQUEST_STAGES = list(
+    itertools.chain.from_iterable(
+        itertools.permutations(SOURCE_STAGES, r)
+        for r in range(1, len(SOURCE_STAGES) + 1)
+    )
+)
 
 
 @pytest.mark.parametrize("request_stages", _ALL_REQUEST_STAGES)
@@ -115,6 +117,7 @@ def test_type_chain_matrix_via_validate(out_t, in_t):
 # E4 — DataRequest field-existence matrix
 # ---------------------------------------------------------------------------
 
+
 def test_all_fields_distinguish_hashes():
     """Changing exactly one field must change the hash."""
     source = PermissiveSource(source_id="s", stages=[])
@@ -150,6 +153,7 @@ def test_all_fields_distinguish_hashes():
 # ---------------------------------------------------------------------------
 # E5 — cache_key int round-trip
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("key", list(range(0, 100)) + [2**63, 2**64 - 1])
 def test_int_cache_key_round_trip(key):

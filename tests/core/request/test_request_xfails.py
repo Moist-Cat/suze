@@ -14,16 +14,18 @@ from conftest import StageStub, PermissiveSource
 @pytest.mark.xfail(
     strict=True,
     reason="BUG-3: all lambdas share identity 'signature:<lambda>', "
-           "so two requests with different lambdas in stage params collide.",
+    "so two requests with different lambdas in stage params collide.",
 )
 def test_different_lambdas_produce_different_hashes():
     source = PermissiveSource(source_id="s", stages=[])
     r1 = DataRequest(
-        source=source, request_id="r1",
+        source=source,
+        request_id="r1",
         stages={"transform": StageStub(parameters={"fn": lambda x: x + 1})},
     )
     r2 = DataRequest(
-        source=source, request_id="r2",
+        source=source,
+        request_id="r2",
         stages={"transform": StageStub(parameters={"fn": lambda x: x + 2})},
     )
     assert hash(r1) != hash(r2)
@@ -32,7 +34,7 @@ def test_different_lambdas_produce_different_hashes():
 @pytest.mark.xfail(
     strict=True,
     reason="BUG-4: distinct functions with the same __name__ collide in "
-           "cache key, causing cross-module cache poisoning.",
+    "cache key, causing cross-module cache poisoning.",
 )
 def test_same_name_functions_produce_different_hashes():
     source = PermissiveSource(source_id="s", stages=[])
@@ -40,6 +42,7 @@ def test_same_name_functions_produce_different_hashes():
     def make_fn():
         def same(x):
             return x
+
         return same
 
     fn1 = make_fn()
@@ -48,11 +51,13 @@ def test_same_name_functions_produce_different_hashes():
     assert fn1.__name__ == fn2.__name__ == "same"
 
     r1 = DataRequest(
-        source=source, request_id="r1",
+        source=source,
+        request_id="r1",
         stages={"transform": StageStub(parameters={"fn": fn1})},
     )
     r2 = DataRequest(
-        source=source, request_id="r2",
+        source=source,
+        request_id="r2",
         stages={"transform": StageStub(parameters={"fn": fn2})},
     )
     assert hash(r1) != hash(r2)

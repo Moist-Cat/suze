@@ -24,6 +24,7 @@ from conftest import (
 # Basic fetch
 # ---------------------------------------------------------------------------
 
+
 def test_single_load_stage(make_ds):
     ds = make_ds(strategies={"load": lambda **kw: "hello"})
     result = asyncio.run(ds.fetch({"load": {"strategy": "default"}}))
@@ -31,23 +32,31 @@ def test_single_load_stage(make_ds):
 
 
 def test_two_stage_pipeline(make_ds):
-    ds = make_ds(strategies={
-        "load": lambda **kw: "initial",
-        "transform": lambda data, deps, **kw: data + "_done",
-    })
-    result = asyncio.run(ds.fetch({
-        "load": {"strategy": "default"},
-        "transform": {"strategy": "default"},
-    }))
+    ds = make_ds(
+        strategies={
+            "load": lambda **kw: "initial",
+            "transform": lambda data, deps, **kw: data + "_done",
+        }
+    )
+    result = asyncio.run(
+        ds.fetch(
+            {
+                "load": {"strategy": "default"},
+                "transform": {"strategy": "default"},
+            }
+        )
+    )
     assert result == "initial_done"
 
 
 def test_stage_absent_from_request_is_noop(make_ds):
     """Invariant J8: missing stage = no-op."""
-    ds = make_ds(strategies={
-        "load": lambda **kw: "ok",
-        "transform": lambda data, deps, **kw: data + "_x",
-    })
+    ds = make_ds(
+        strategies={
+            "load": lambda **kw: "ok",
+            "transform": lambda data, deps, **kw: data + "_x",
+        }
+    )
     result = asyncio.run(ds.fetch({"load": {"strategy": "default"}}))
     assert result == "ok"
 
@@ -56,18 +65,26 @@ def test_stage_with_params_but_no_strategy_raises(make_ds):
     """Invariant J9: parameters without resolvable strategy → ValueError."""
     ds = make_ds(strategies={"load": lambda **kw: "ok"})
     with pytest.raises(ValueError, match="no strategy set"):
-        asyncio.run(ds.fetch({
-            "load": {"strategy": "unregistered", "parameters": {"x": 1}},
-        }))
+        asyncio.run(
+            ds.fetch(
+                {
+                    "load": {"strategy": "unregistered", "parameters": {"x": 1}},
+                }
+            )
+        )
 
 
 def test_stage_without_params_and_no_strategy_is_noop(make_ds):
     """Invariant J9: no params + no strategy = pass-through."""
     ds = make_ds(strategies={"load": lambda **kw: "ok"})
-    result = asyncio.run(ds.fetch({
-        "load": {"strategy": "default"},
-        "transform": {"strategy": "unregistered"},
-    }))
+    result = asyncio.run(
+        ds.fetch(
+            {
+                "load": {"strategy": "default"},
+                "transform": {"strategy": "unregistered"},
+            }
+        )
+    )
     assert result == "ok"
 
 
@@ -83,17 +100,24 @@ def test_async_load_is_awaited(make_ds):
 
 def test_async_pipe_is_awaited(make_ds):
     """Invariant J10: async pipe is awaited."""
+
     async def async_pipe(data, deps, **kw):
         return data + "_piped"
 
-    ds = make_ds(strategies={
-        "load": lambda **kw: "start",
-        "pipe": async_pipe,
-    })
-    result = asyncio.run(ds.fetch({
-        "load": {"strategy": "default"},
-        "pipe": {"strategy": "default"},
-    }))
+    ds = make_ds(
+        strategies={
+            "load": lambda **kw: "start",
+            "pipe": async_pipe,
+        }
+    )
+    result = asyncio.run(
+        ds.fetch(
+            {
+                "load": {"strategy": "default"},
+                "pipe": {"strategy": "default"},
+            }
+        )
+    )
     assert result == "start_piped"
 
 
@@ -105,9 +129,13 @@ def test_load_receives_kwargs_only(make_ds):
         return "ok"
 
     ds = make_ds(strategies={"load": load})
-    asyncio.run(ds.fetch({
-        "load": {"strategy": "default", "parameters": {"a": 1, "b": 2}},
-    }))
+    asyncio.run(
+        ds.fetch(
+            {
+                "load": {"strategy": "default", "parameters": {"a": 1, "b": 2}},
+            }
+        )
+    )
     assert captured == {"a": 1, "b": 2}
 
 
@@ -119,14 +147,20 @@ def test_transform_receives_data_and_deps(make_ds):
         captured["deps"] = deps
         return data
 
-    ds = make_ds(strategies={
-        "load": lambda **kw: "loaded",
-        "transform": transform,
-    })
-    asyncio.run(ds.fetch({
-        "load": {"strategy": "default"},
-        "transform": {"strategy": "default"},
-    }))
+    ds = make_ds(
+        strategies={
+            "load": lambda **kw: "loaded",
+            "transform": transform,
+        }
+    )
+    asyncio.run(
+        ds.fetch(
+            {
+                "load": {"strategy": "default"},
+                "transform": {"strategy": "default"},
+            }
+        )
+    )
     assert captured["data"] == "loaded"
     assert captured["deps"] == {}
 
@@ -145,24 +179,32 @@ def test_stage_execution_order(make_ds):
         def fn(data, deps, **kw):
             order.append(name)
             return f"{data}+{name}"
+
         return fn
 
-    ds = make_ds(strategies={
-        "load": lambda **kw: (order.append("load"), "x")[1],
-        "search": mk("search"),
-        "transform": mk("transform"),
-    })
-    asyncio.run(ds.fetch({
-        "load": {"strategy": "default"},
-        "search": {"strategy": "default"},
-        "transform": {"strategy": "default"},
-    }))
+    ds = make_ds(
+        strategies={
+            "load": lambda **kw: (order.append("load"), "x")[1],
+            "search": mk("search"),
+            "transform": mk("transform"),
+        }
+    )
+    asyncio.run(
+        ds.fetch(
+            {
+                "load": {"strategy": "default"},
+                "search": {"strategy": "default"},
+                "transform": {"strategy": "default"},
+            }
+        )
+    )
     assert order == ["load", "search", "transform"]
 
 
 # ---------------------------------------------------------------------------
 # Cache behavior
 # ---------------------------------------------------------------------------
+
 
 def test_cache_hit_skips_execution(make_ds):
     calls = []
@@ -183,13 +225,18 @@ def test_cache_hit_skips_execution(make_ds):
 def test_cache_hit_does_not_resolve_dependencies(make_ds):
     """Invariant J7: cache hit short-circuits dependency resolution."""
     dep_calls = []
-    dep_ds = make_ds(source_id="dep", strategies={
-        "load": lambda **kw: (dep_calls.append(1), "dep")[1],
-    })
+    dep_ds = make_ds(
+        source_id="dep",
+        strategies={
+            "load": lambda **kw: (dep_calls.append(1), "dep")[1],
+        },
+    )
 
-    ds = make_ds(strategies={
-        "load": lambda **kw: None,  # won't be called on hit
-    })
+    ds = make_ds(
+        strategies={
+            "load": lambda **kw: None,  # won't be called on hit
+        }
+    )
     # Prime the cache with a successful fetch
     dep = make_request(dep_ds, {"load": {"strategy": "default"}}, request_id="d1")
     root = make_request(
@@ -211,6 +258,7 @@ def test_cache_hit_does_not_resolve_dependencies(make_ds):
 # ---------------------------------------------------------------------------
 # Single-flight deduplication
 # ---------------------------------------------------------------------------
+
 
 def test_singleflight_executes_once(make_ds):
     """Invariant J2: concurrent identical requests → one execution."""
@@ -234,6 +282,7 @@ def test_singleflight_executes_once(make_ds):
 
 def test_singleflight_failure_propagates_to_waiters(make_ds):
     """Invariant J4: leader exception reaches all waiters."""
+
     async def boom(**kw):
         await asyncio.sleep(0.05)
         raise RuntimeError("boom")
@@ -255,6 +304,7 @@ def test_singleflight_failure_propagates_to_waiters(make_ds):
 
 def test_singleflight_leader_cancellation_cancels_waiters(make_ds):
     """Invariant J5: leader cancel → waiter cancel."""
+
     async def slow(**kw):
         await asyncio.sleep(1.0)  # long enough
         return "never"
@@ -286,6 +336,7 @@ def test_singleflight_leader_cancellation_cancels_waiters(make_ds):
 
 def test_singleflight_leader_failure_cleans_inflight(make_ds):
     """Invariant J3: _inflight is empty after failure."""
+
     async def boom(**kw):
         raise RuntimeError("boom")
 
@@ -305,6 +356,7 @@ def test_singleflight_leader_failure_cleans_inflight(make_ds):
 # Dependencies
 # ---------------------------------------------------------------------------
 
+
 def test_dependencies_resolved_and_keyed_by_id(make_ds):
     """Invariant J6: deps dict keyed by request_id."""
     captured = {}
@@ -317,10 +369,12 @@ def test_dependencies_resolved_and_keyed_by_id(make_ds):
     dep1 = make_request(dep_ds, {"load": {"strategy": "default"}}, request_id="d1")
     dep2 = make_request(dep_ds, {"load": {"strategy": "default"}}, request_id="d2")
 
-    root_ds = make_ds(strategies={
-        "load": lambda **kw: "root-load",
-        "transform": capture,
-    })
+    root_ds = make_ds(
+        strategies={
+            "load": lambda **kw: "root-load",
+            "transform": capture,
+        }
+    )
     root = make_request(
         root_ds,
         {"load": {"strategy": "default"}, "transform": {"strategy": "default"}},
@@ -357,6 +411,7 @@ def test_dependencies_resolve_concurrently(make_ds):
         await root_ds.fetch(root)
 
     import time
+
     start = time.time()
     asyncio.run(_body())
     elapsed = time.time() - start
@@ -370,6 +425,7 @@ def test_dependencies_resolve_concurrently(make_ds):
 # ---------------------------------------------------------------------------
 # Observers
 # ---------------------------------------------------------------------------
+
 
 def test_observer_lifecycle_happy_path(make_ds):
     obs = RecordingObserver()
@@ -422,6 +478,7 @@ def test_observer_failure_event(make_ds):
 # Source hashing / identity
 # ---------------------------------------------------------------------------
 
+
 def test_source_hash_stable():
     ds1 = DataSource(source_id="stable")
     ds2 = DataSource(source_id="stable")
@@ -438,6 +495,7 @@ def test_source_str_does_not_leak_id():
 # ---------------------------------------------------------------------------
 # register_stage
 # ---------------------------------------------------------------------------
+
 
 def test_register_stage_inserts_after():
     ds = DataSource(source_id="order")

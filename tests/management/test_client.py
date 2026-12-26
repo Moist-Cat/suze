@@ -15,6 +15,7 @@ from suze.management.protocol import encode, decode, new_envelope, RemoteError
 # default_socket
 # ---------------------------------------------------------------------------
 
+
 def test_default_socket_honors_env(monkeypatch, tmp_path):
     target = tmp_path / "env.sock"
     monkeypatch.setenv("SUZE_SOCKET", str(target))
@@ -39,6 +40,7 @@ def test_default_socket_falls_back_to_tmp(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 # Client over a real Unix socket
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def echo_server(unix_socket_path):
@@ -88,9 +90,16 @@ def test_client_remote_error(unix_socket_path):
 
     async def handle(reader, writer):
         await reader.readline()
-        writer.write(encode({
-            "id": "x", "protocol": 1, "ok": False, "error": "boom",
-        }))
+        writer.write(
+            encode(
+                {
+                    "id": "x",
+                    "protocol": 1,
+                    "ok": False,
+                    "error": "boom",
+                }
+            )
+        )
         await writer.drain()
         writer.close()
         try:

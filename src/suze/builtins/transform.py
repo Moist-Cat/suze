@@ -12,97 +12,6 @@ from suze.meta.log import get_logger
 logger = get_logger("transform")
 
 
-def regex_transformer(
-    field: str,
-    pattern: str,
-    operation: str = "match",
-    replacement: str = None,
-    group=None,
-    flags: int = 0,
-):
-    """
-    A general-purpose regex transformer with multiple operations.
-
-    Args:
-        field: Input string to process
-        pattern: Regular expression pattern
-        operation: Type of operation to perform:
-                   "match" - Find first match (default)
-                   "search" - Search for pattern anywhere in string
-                   "findall" - Find all matches
-                   "sub" - Substitute matches with replacement
-                   "split" - Split string using pattern as delimiter
-                   "groups" - Return all captured groups
-                   "span" - Return start and end indices of match
-        replacement: Replacement string for "sub" operation
-        group: For match/search operations, specify which group to return.
-               Can be integer (group number) or string (named group)
-        flags: Regex flags (re.IGNORECASE, re.MULTILINE, etc.)
-
-    Returns:
-        Transformed string, list of matches, or None if no match found
-
-    Examples:
-        >>> regex_transformer("test@example.com", r"@(.+)", "match", group=1)
-        'example.com'
-        >>> regex_transformer("a,b,c", r",", "split")
-        ['a', 'b', 'c']
-        >>> regex_transformer("hello world", r"world", "sub", "there")
-        'hello there'
-
-    Raises:
-        ValueError: If operation is unknown or replacement is missing for 'sub' operation.
-    """
-    if operation == "match":
-        match = re.match(pattern, field, flags)
-        if not match:
-            return None
-
-        if group is not None:
-            if isinstance(group, str):
-                return match.group(group)
-            return match.group(group)
-
-        return match.group(0) if match else None
-
-    elif operation == "search":
-        match = re.search(pattern, field, flags)
-        if not match:
-            return None
-
-        if group is not None:
-            if isinstance(group, str):
-                return match.group(group)
-            return match.group(group)
-
-        return match.group(0)
-
-    elif operation == "findall":
-        return re.findall(pattern, field, flags)
-
-    elif operation == "sub":
-        if replacement is None:
-            raise ValueError("Replacement string required for 'sub' operation")
-        return re.sub(pattern, replacement, field, flags=flags)
-
-    elif operation == "split":
-        return re.split(pattern, field, flags=flags)
-
-    elif operation == "groups":
-        match = re.search(pattern, field, flags)
-        return match.groups() if match else None
-
-    elif operation == "span":
-        match = re.search(pattern, field, flags)
-        return match.span() if match else None
-
-    else:
-        raise ValueError(
-            f"Unknown operation: {operation}. "
-            f"Must be one of: match, search, findall, sub, split, groups, span"
-        )
-
-
 def field_transform(items, dependencies, target=None, keys=None, transformer=None):
     """
     Adds or updates a field based on other field(s) and a transformer function.
@@ -138,6 +47,7 @@ def field_transform(items, dependencies, target=None, keys=None, transformer=Non
         - The `dependencies` parameter is part of the transformation function
           signature convention but not used in this implementation.
     """
+    # if not all keys are present, choose a policy
     if not items or not target or not keys or not transformer:
         return items
 

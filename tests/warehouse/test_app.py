@@ -70,7 +70,7 @@ def test_register_pipeline_field_collision_raises():
 
 def test_register_pipeline_reserved_field_raises():
     class BadSat(AppSchema):
-        entity_id: str
+        valid_to: str
 
     app = Application("myapp", schema=AppSchema)
     with pytest.raises(ValueError, match="reserved"):

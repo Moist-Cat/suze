@@ -21,6 +21,7 @@ from conftest import StageStub, PermissiveSource, TypedSource, TypedSpec
 # Feature F1/F2 — auto-generated request_id
 # ---------------------------------------------------------------------------
 
+
 def test_auto_id_unique_per_class():
     class A(DataRequest):
         pass
@@ -53,6 +54,7 @@ def test_user_supplied_id_preserved():
 
 def test_user_id_does_not_consume_counter():
     """Invariant I2: user-supplied IDs must not perturb the auto sequence."""
+
     class A(DataRequest):
         pass
 
@@ -74,6 +76,7 @@ def test_user_id_does_not_consume_counter():
 # ---------------------------------------------------------------------------
 # Feature F4 — cache_key normalization
 # ---------------------------------------------------------------------------
+
 
 @pytest.mark.parametrize("key", [0, 1, 42, -1, 2**63, 2**64 - 1])
 def test_cache_key_int_preserved(key):
@@ -117,6 +120,7 @@ def test_dummy_key_is_unique_string():
 # Feature F5 — bind
 # ---------------------------------------------------------------------------
 
+
 def test_bind_sets_source():
     source = PermissiveSource()
     r = DataRequest(request_id="x", cache_key=1)
@@ -146,6 +150,7 @@ def test_bind_mismatch_raises():
 # Feature F3 — stage coercion
 # ---------------------------------------------------------------------------
 
+
 def test_stage_dict_is_coerced():
     """Passing a dict through the documented format must produce a stage object."""
     r = DataRequest(
@@ -171,6 +176,7 @@ def test_empty_stages_does_not_call_build_stage_config():
 # ---------------------------------------------------------------------------
 # Feature F6 — validate (ordering)
 # ---------------------------------------------------------------------------
+
 
 def test_validate_skips_when_no_source():
     """Invariant I11: validate is a no-op without source."""
@@ -220,6 +226,7 @@ def test_validate_skips_unknown_stage_names():
 # ---------------------------------------------------------------------------
 # Feature F6 — validate (type chain)
 # ---------------------------------------------------------------------------
+
 
 def test_validate_type_chain_incompatible_raises():
     source = TypedSource(
@@ -282,6 +289,7 @@ def test_validate_any_and_object_are_compatible(compat_type):
 # Feature F7 — __hash__
 # ---------------------------------------------------------------------------
 
+
 def test_hash_is_idempotent():
     """Invariant I6."""
     source = PermissiveSource(stages=[])
@@ -308,11 +316,13 @@ def test_hash_in_range():
 def test_hash_depends_on_stages():
     source = PermissiveSource(source_id="s", stages=[])
     r1 = DataRequest(
-        source=source, request_id="x",
+        source=source,
+        request_id="x",
         stages={"a": StageStub(strategy="one")},
     )
     r2 = DataRequest(
-        source=source, request_id="x",
+        source=source,
+        request_id="x",
         stages={"a": StageStub(strategy="two")},
     )
     assert hash(r1) != hash(r2)
@@ -330,14 +340,16 @@ def test_hash_independent_of_stage_dict_order():
     """Invariant I7 + sort_keys=True in json.dumps."""
     source = PermissiveSource(source_id="s", stages=[])
     r1 = DataRequest(
-        source=source, request_id="x",
+        source=source,
+        request_id="x",
         stages={
             "a": StageStub(strategy="one"),
             "b": StageStub(strategy="two"),
         },
     )
     r2 = DataRequest(
-        source=source, request_id="x",
+        source=source,
+        request_id="x",
         stages={
             "b": StageStub(strategy="two"),
             "a": StageStub(strategy="one"),
@@ -351,8 +363,12 @@ def test_hash_independent_of_dep_order():
     source = PermissiveSource(source_id="s", stages=[])
     dep1 = DataRequest(source=source, request_id="d1", cache_key=1)
     dep2 = DataRequest(source=source, request_id="d2", cache_key=2)
-    r1 = DataRequest(source=source, request_id="x", dependency_requirements=[dep1, dep2])
-    r2 = DataRequest(source=source, request_id="x", dependency_requirements=[dep2, dep1])
+    r1 = DataRequest(
+        source=source, request_id="x", dependency_requirements=[dep1, dep2]
+    )
+    r2 = DataRequest(
+        source=source, request_id="x", dependency_requirements=[dep2, dep1]
+    )
     assert hash(r1) == hash(r2)
 
 
@@ -366,12 +382,15 @@ def test_hash_distinguishes_subclasses():
     class B(DataRequest):
         pass
 
-    assert hash(A(source=source, request_id="x")) != hash(B(source=source, request_id="x"))
+    assert hash(A(source=source, request_id="x")) != hash(
+        B(source=source, request_id="x")
+    )
 
 
 # ---------------------------------------------------------------------------
 # Feature F8/F9 — fetch and str
 # ---------------------------------------------------------------------------
+
 
 def test_fetch_delegates_to_source():
     calls = []
@@ -393,7 +412,9 @@ def test_fetch_delegates_to_source():
 def test_str_contains_expected_fields():
     source = PermissiveSource(source_id="src", stages=[])
     r = DataRequest(
-        source=source, request_id="rid", stages={"a": StageStub()},
+        source=source,
+        request_id="rid",
+        stages={"a": StageStub()},
     )
     s = str(r)
     assert "DataRequest" in s
@@ -412,11 +433,13 @@ def test_repr_is_str():
 # Feature F4 — replace resets hash cache
 # ---------------------------------------------------------------------------
 
+
 def test_replace_resets_hash_cache():
     """Invariant I14: dataclasses.replace resets _hash_cache."""
     source = PermissiveSource(source_id="s", stages=[])
     r = DataRequest(
-        source=source, request_id="x",
+        source=source,
+        request_id="x",
         stages={"a": StageStub(strategy="one")},
     )
     h_before = hash(r)
@@ -435,6 +458,7 @@ def test_replace_same_fields_same_hash():
 # ---------------------------------------------------------------------------
 # Encoder / get_function_identity behavior via public surface
 # ---------------------------------------------------------------------------
+
 
 def test_encoder_rejects_memory_address():
     class Bad:
@@ -474,6 +498,7 @@ def test_encoder_function_identity_stable():
 # _types_compatible direct surface
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize(
     "out_t,in_t,expected",
     [
@@ -486,7 +511,7 @@ def test_encoder_function_identity_stable():
         (str, str, True),
         (str, int, False),
         (int, str, False),
-        (bool, int, True),    # bool is a subclass of int
+        (bool, int, True),  # bool is a subclass of int
         (int, bool, False),
     ],
 )

@@ -13,20 +13,19 @@ from suze.management.daemon import (
     Daemon,
     DaemonConfig,
     CoordinatorConfig,
-    PipelineEntry,
     PidFile,
     _resolve,
     _sd_notify,
     load_config,
 )
-from suze.management.scheduler import Scheduler
-
-from conftest import make_req, TinySource
+from suze.management.backends.scheduler import Scheduler
+from tests.management.conftest import make_req, TinySource
 
 
 # ---------------------------------------------------------------------------
 # PidFile
 # ---------------------------------------------------------------------------
+
 
 def test_pidfile_acquire_release(tmp_path):
     pf = PidFile(tmp_path / "daemon.pid")
@@ -51,6 +50,7 @@ def test_pidfile_double_acquire_raises(tmp_path):
 # ---------------------------------------------------------------------------
 # _sd_notify
 # ---------------------------------------------------------------------------
+
 
 def test_sd_notify_noop_without_env(monkeypatch):
     monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
@@ -78,21 +78,30 @@ def test_sd_notify_sends_dgram(monkeypatch, tmp_path):
 # load_config — TOML parsing
 # ---------------------------------------------------------------------------
 
+
 def test_load_config_minimal(tmp_path, monkeypatch):
     monkeypatch.setenv("SUZE_SOCKET", str(tmp_path / "d.sock"))
     cfg_file = tmp_path / "a.toml"
-    cfg_file.write_text(textwrap.dedent("""
+    cfg_file.write_text(
+        textwrap.dedent(
+            """
         [daemon]
-        socket = \"""" + str(tmp_path / "d.sock") + """\"
-        pidfile = \"""" + str(tmp_path / "d.pid") + """\"
+        socket = \""""
+            + str(tmp_path / "d.sock")
+            + """\"
+        pidfile = \""""
+            + str(tmp_path / "d.pid")
+            + """\"
         socket_mode = "0600"
 
         [coordinator]
-        backend = "suze.management.scheduler:Scheduler"
+        backend = "suze.management.backends.scheduler:Scheduler"
 
         [[pipelines]]
         entry = "tests.management.conftest:TEST_REQ_A"
-    """))
+    """
+        )
+    )
 
     cfg = load_config([cfg_file])
     assert isinstance(cfg, DaemonConfig)
@@ -105,20 +114,28 @@ def test_load_config_minimal(tmp_path, monkeypatch):
 def test_load_config_merges_multiple_files(tmp_path):
     a = tmp_path / "a.toml"
     b = tmp_path / "b.toml"
-    a.write_text(textwrap.dedent("""
+    a.write_text(
+        textwrap.dedent(
+            """
         [daemon]
         socket = "/tmp/a.sock"
 
         [[pipelines]]
         entry = "tests.management.conftest:TEST_REQ_A"
-    """))
-    b.write_text(textwrap.dedent("""
+    """
+        )
+    )
+    b.write_text(
+        textwrap.dedent(
+            """
         [daemon]
         socket_mode = "0666"
 
         [[pipelines]]
         entry = "tests.management.conftest:TEST_REQ_B"
-    """))
+    """
+        )
+    )
 
     cfg = load_config([a, b])
     assert len(cfg.pipelines) == 2
@@ -127,7 +144,9 @@ def test_load_config_merges_multiple_files(tmp_path):
 
 def test_load_config_pipeline_ids_unique(tmp_path):
     cfg_file = tmp_path / "a.toml"
-    cfg_file.write_text(textwrap.dedent("""
+    cfg_file.write_text(
+        textwrap.dedent(
+            """
         [daemon]
         socket = "/tmp/x.sock"
 
@@ -136,7 +155,9 @@ def test_load_config_pipeline_ids_unique(tmp_path):
 
         [[pipelines]]
         entry = "tests.management.conftest:TEST_REQ_B"
-    """))
+    """
+        )
+    )
     cfg = load_config([cfg_file])
     ids = [e.request.request_id for e in cfg.pipelines]
     assert len(ids) == len(set(ids))
@@ -146,11 +167,12 @@ def test_load_config_pipeline_ids_unique(tmp_path):
 # _resolve
 # ---------------------------------------------------------------------------
 
+
 def test_resolve_happy_path():
     from suze.management.protocol import Coordinator
-    from suze.management.scheduler import Scheduler as S
+    from suze.management.backends.scheduler import Scheduler as S
 
-    obj = _resolve("suze.management.scheduler:Scheduler", Coordinator)
+    obj = _resolve("suze.management.backends.scheduler:Scheduler", Coordinator)
     assert obj is S
 
 
@@ -161,12 +183,13 @@ def test_resolve_bad_spec_raises_value_error():
 
 def test_resolve_wrong_type_raises_type_error():
     with pytest.raises(TypeError, match="should be a"):
-        _resolve("suze.management.scheduler:Scheduler", int)
+        _resolve("suze.management.backends.scheduler:Scheduler", int)
 
 
 # ---------------------------------------------------------------------------
 # Daemon._dispatch — command routing
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def daemon_for_dispatch(monkeypatch, tmp_path, tiny_source):
@@ -178,7 +201,6 @@ def daemon_for_dispatch(monkeypatch, tmp_path, tiny_source):
         pidfile=tmp_path / "d.pid",
         socket_mode=0o600,
         coordinator_config=CoordinatorConfig(Scheduler, {}),
-        max_retained_pipelines=100,
         report_interval=0,
         pipelines=[],
     )
@@ -186,24 +208,32 @@ def daemon_for_dispatch(monkeypatch, tmp_path, tiny_source):
     # Register the pipeline synchronously (bypass _register_pipelines since
     # it's async and requires coordinator.add)
     pid = d.manager.register_pipeline(make_req(tiny_source, request_id="p1"))
-    asyncio.run(d.coordinator.add(
-        pipeline_id=pid,
-        trigger=__import__("suze.management.protocol", fromlist=["Trigger"]).Trigger.INTERVAL,
-        interval=60,
-    ))
+    asyncio.run(
+        d.coordinator.add(
+            pipeline_id=pid,
+            trigger=__import__(
+                "suze.management.protocol", fromlist=["Trigger"]
+            ).Trigger.INTERVAL,
+            interval=60,
+        )
+    )
     d._registered_pid = pid
     return d
 
 
 def test_dispatch_unknown_cmd(daemon_for_dispatch):
-    resp = asyncio.run(daemon_for_dispatch._dispatch({"cmd": "nope", "args": {}, "id": "1"}))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch({"cmd": "nope", "args": {}, "id": "1"})
+    )
     assert resp["ok"] is False
     assert "unknown cmd" in resp["error"]
     assert resp["protocol"] == 1
 
 
 def test_dispatch_ping(daemon_for_dispatch):
-    resp = asyncio.run(daemon_for_dispatch._dispatch({"cmd": "ping", "args": {}, "id": "1"}))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch({"cmd": "ping", "args": {}, "id": "1"})
+    )
     assert resp["ok"] is True
     assert resp["result"]["status"] == "ok"
     assert resp["result"]["pid"] == os.getpid()
@@ -211,7 +241,9 @@ def test_dispatch_ping(daemon_for_dispatch):
 
 
 def test_dispatch_list(daemon_for_dispatch):
-    resp = asyncio.run(daemon_for_dispatch._dispatch({"cmd": "list", "args": {}, "id": "1"}))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch({"cmd": "list", "args": {}, "id": "1"})
+    )
     assert resp["ok"] is True
     assert "pipelines" in resp["result"]
     assert "coordinator" in resp["result"]
@@ -221,17 +253,21 @@ def test_dispatch_list(daemon_for_dispatch):
 
 def test_dispatch_status_found(daemon_for_dispatch):
     pid = daemon_for_dispatch._registered_pid
-    resp = asyncio.run(daemon_for_dispatch._dispatch(
-        {"cmd": "status", "args": {"pipeline_id": pid}, "id": "1"}
-    ))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch(
+            {"cmd": "status", "args": {"pipeline_id": pid}, "id": "1"}
+        )
+    )
     assert resp["ok"] is True
     assert "pipeline" in resp["result"]
 
 
 def test_dispatch_status_not_found(daemon_for_dispatch):
-    resp = asyncio.run(daemon_for_dispatch._dispatch(
-        {"cmd": "status", "args": {"pipeline_id": "nope"}, "id": "1"}
-    ))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch(
+            {"cmd": "status", "args": {"pipeline_id": "nope"}, "id": "1"}
+        )
+    )
     assert resp["ok"] is False
     assert "no pipeline" in resp["error"]
 
@@ -244,9 +280,11 @@ def test_dispatch_view(daemon_for_dispatch, monkeypatch):
     monkeypatch.setattr(daemon_mod, "render", fake)
 
     pid = daemon_for_dispatch._registered_pid
-    resp = asyncio.run(daemon_for_dispatch._dispatch(
-        {"cmd": "view", "args": {"pipeline_id": pid}, "id": "1"}
-    ))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch(
+            {"cmd": "view", "args": {"pipeline_id": pid}, "id": "1"}
+        )
+    )
     assert resp["ok"] is True
     assert resp["result"]["content"] == "rendered-mermaid"
 
@@ -254,28 +292,36 @@ def test_dispatch_view(daemon_for_dispatch, monkeypatch):
 def test_dispatch_pause_missing_raises(daemon_for_dispatch):
     """pause on a pipeline that isn't running raises ValueError."""
     pid = daemon_for_dispatch._registered_pid
-    resp = asyncio.run(daemon_for_dispatch._dispatch(
-        {"cmd": "pause", "args": {"pipeline_id": pid}, "id": "1"}
-    ))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch(
+            {"cmd": "pause", "args": {"pipeline_id": pid}, "id": "1"}
+        )
+    )
     assert resp["ok"] is False
     assert "not running" in resp["error"]
 
 
 def test_dispatch_enable_disable(daemon_for_dispatch):
     pid = daemon_for_dispatch._registered_pid
-    resp = asyncio.run(daemon_for_dispatch._dispatch(
-        {"cmd": "disable", "args": {"pipeline_id": pid}, "id": "1"}
-    ))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch(
+            {"cmd": "disable", "args": {"pipeline_id": pid}, "id": "1"}
+        )
+    )
     assert resp["ok"] is True
     assert resp["result"] == {"disabled": pid}
-    resp = asyncio.run(daemon_for_dispatch._dispatch(
-        {"cmd": "enable", "args": {"pipeline_id": pid}, "id": "1"}
-    ))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch(
+            {"cmd": "enable", "args": {"pipeline_id": pid}, "id": "1"}
+        )
+    )
     assert resp["ok"] is True
 
 
 def test_dispatch_report(daemon_for_dispatch):
-    resp = asyncio.run(daemon_for_dispatch._dispatch({"cmd": "report", "args": {}, "id": "1"}))
+    resp = asyncio.run(
+        daemon_for_dispatch._dispatch({"cmd": "report", "args": {}, "id": "1"})
+    )
     assert resp["ok"] is True
     assert resp["result"]["version"] == 1
     assert "pipelines" in resp["result"]
@@ -283,8 +329,11 @@ def test_dispatch_report(daemon_for_dispatch):
 
 def test_dispatch_shutdown(daemon_for_dispatch):
     """_cmd_shutdown schedules stop_event; returns immediately."""
+
     async def _run():
-        resp = await daemon_for_dispatch._dispatch({"cmd": "shutdown", "args": {}, "id": "1"})
+        resp = await daemon_for_dispatch._dispatch(
+            {"cmd": "shutdown", "args": {}, "id": "1"}
+        )
         assert resp["ok"] is True
         assert resp["result"] == {"shutting_down": True}
         # stop_event is scheduled — wait briefly
@@ -298,6 +347,7 @@ def test_dispatch_shutdown(daemon_for_dispatch):
 # Full socket lifecycle — end-to-end
 # ---------------------------------------------------------------------------
 
+
 def test_daemon_socket_serves_ping(tmp_path, monkeypatch, roundtrip):
     """Start a real daemon on a tmp socket, ping it, stop it."""
     sock = tmp_path / "daemon.sock"
@@ -309,7 +359,6 @@ def test_daemon_socket_serves_ping(tmp_path, monkeypatch, roundtrip):
         pidfile=pidfile,
         socket_mode=0o600,
         coordinator_config=CoordinatorConfig(Scheduler, {}),
-        max_retained_pipelines=100,
         report_interval=0,
         pipelines=[],
     )
@@ -325,9 +374,15 @@ def test_daemon_socket_serves_ping(tmp_path, monkeypatch, roundtrip):
         assert sock.exists(), "socket not created"
         assert sock.stat().st_mode & 0o777 == 0o600
 
-        resp = await roundtrip(sock, {
-            "cmd": "ping", "args": {}, "id": "t1", "protocol": 1,
-        })
+        resp = await roundtrip(
+            sock,
+            {
+                "cmd": "ping",
+                "args": {},
+                "id": "t1",
+                "protocol": 1,
+            },
+        )
         assert resp["ok"] is True
         assert resp["result"]["status"] == "ok"
 
@@ -350,7 +405,6 @@ def test_daemon_refuses_when_socket_in_use(tmp_path, monkeypatch):
         pidfile=pidfile,
         socket_mode=0o600,
         coordinator_config=CoordinatorConfig(Scheduler, {}),
-        max_retained_pipelines=100,
         report_interval=0,
         pipelines=[],
     )

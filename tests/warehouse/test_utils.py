@@ -35,21 +35,20 @@ def test_temporal_columns_shape():
 def test_add_metadata_renames_id():
     tm = make_type_map()
     out = add_metadata({"id": "TEXT NOT NULL", "x": "BIGINT NOT NULL"}, tm)
-    assert "entity_id" in out
-    assert "id" not in out
-    assert out["entity_id"] == "TEXT NOT NULL"
+    assert "id" in out
+    assert out["id"] == "TEXT NOT NULL"
 
 
-def test_add_metadata_preserves_not_null_on_entity_id():
+def test_add_metadata_preserves_not_null_on_id():
     tm = make_type_map()
     out = add_metadata({"id": "TEXT NOT NULL"}, tm)
-    assert "NOT NULL" in out["entity_id"]
+    assert "NOT NULL" in out["id"]
 
 
-def test_add_metadata_creates_entity_id_when_id_absent():
+def test_add_metadata_creates_id_when_id_absent():
     tm = make_type_map()
     out = add_metadata({"x": "BIGINT NOT NULL"}, tm)
-    assert out["entity_id"] == f"{tm.text} NOT NULL"
+    assert out["id"] == f"{tm.text} NOT NULL"
 
 
 def test_add_metadata_appends_temporal():
@@ -71,15 +70,15 @@ def test_add_metadata_does_not_mutate_input():
 # ---------------------------------------------------------------------------
 
 
-def test_strip_metadata_renames_entity_id():
-    out = strip_metadata({"entity_id": "1", "x": 42})
+def test_strip_metadata_renames_id():
+    out = strip_metadata({"id": "1", "x": 42})
     assert out == {"id": "1", "x": 42}
 
 
 def test_strip_metadata_removes_temporal_columns():
     out = strip_metadata(
         {
-            "entity_id": "1",
+            "id": "1",
             "valid_from": "t",
             "valid_to": "t",
             "_ingested_at": "t",
@@ -90,7 +89,7 @@ def test_strip_metadata_removes_temporal_columns():
 
 
 def test_strip_metadata_preserves_other_fields():
-    out = strip_metadata({"entity_id": "1", "quarantined": False, "warnings": []})
+    out = strip_metadata({"id": "1", "quarantined": False, "warnings": []})
     assert out == {"id": "1", "quarantined": False, "warnings": []}
 
 
@@ -99,9 +98,9 @@ def test_strip_metadata_none_returns_none():
 
 
 def test_strip_metadata_does_not_mutate_input():
-    src = {"entity_id": "1", "valid_from": "t"}
+    src = {"id": "1", "valid_from": "t"}
     strip_metadata(src)
-    assert "entity_id" in src
+    assert "id" in src
 
 
 def test_add_strip_roundtrip():
@@ -110,7 +109,7 @@ def test_add_strip_roundtrip():
     added = add_metadata({k: "TEXT" for k in orig_row}, tm)
     # simulate row with metadata values set
     db_row = {
-        "entity_id": "1",
+        "id": "1",
         "x": 42,
         "quarantined": False,
         "valid_from": "t0",

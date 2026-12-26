@@ -177,16 +177,6 @@ async def pipe_sink(data: Any, dependencies=None, sink=None, **kwargs) -> Any:
         await sink.dump(storage, path, data, **kwargs)
         return data
 
-    # or a declarative spec (nice for pipeline YAML / dict config)
-    if isinstance(sink, dict):
-        spec = dict(sink)
-        codec: Codec = spec.pop("codec")
-        storage = spec.pop("storage", None) or LocalStorage()
-        path = spec.pop("path")
-        params = {**spec, **kwargs}
-        await codec.dump(storage, path, data, **params)
-        return data
-
     # legacy / escape hatches
     if hasattr(sink, "write"):
         return await sink.write(data, **kwargs)

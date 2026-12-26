@@ -7,12 +7,13 @@ import time
 import pytest
 
 from suze.management.protocol import Trigger
-from suze.management.scheduler import CreditPool, Entry, Scheduler
+from suze.management.backends.scheduler import CreditPool, Entry, Scheduler
 
 
 # ---------------------------------------------------------------------------
 # Entry — dataclass ordering (heap key is next_check)
 # ---------------------------------------------------------------------------
+
 
 def test_entry_orders_by_next_check():
     a = Entry(next_check=1.0, pipeline_id="a")
@@ -32,6 +33,7 @@ def test_entry_other_fields_not_compared():
 # ---------------------------------------------------------------------------
 # CreditPool
 # ---------------------------------------------------------------------------
+
 
 def test_credit_pool_basic():
     async def _run():
@@ -78,6 +80,7 @@ def test_credit_pool_timeout():
 
 def test_credit_pool_cost_capped_at_total():
     """BUG-6: cost > total silently caps. Test documents current behavior."""
+
     async def _run():
         pool = CreditPool(total=4)
         cost = await pool.acquire(100)  # exceeds total
@@ -91,6 +94,7 @@ def test_credit_pool_cost_capped_at_total():
 # ---------------------------------------------------------------------------
 # Fake manager for scheduler unit tests
 # ---------------------------------------------------------------------------
+
 
 class FakeManager:
     """Minimal PipelineManager stand-in."""
@@ -127,6 +131,7 @@ class FakeManager:
 # ---------------------------------------------------------------------------
 # Scheduler lifecycle
 # ---------------------------------------------------------------------------
+
 
 def test_scheduler_start_stop():
     async def _run():
@@ -167,6 +172,7 @@ def test_scheduler_context_manager():
 # add / remove
 # ---------------------------------------------------------------------------
 
+
 def test_scheduler_add_registers_entry():
     async def _run():
         m = FakeManager()
@@ -181,7 +187,7 @@ def test_scheduler_add_registers_entry():
 
 def test_scheduler_cron_requires_croniter():
     """If croniter is absent, CRON trigger must raise at add()."""
-    from suze.management import scheduler as sched_mod
+    from suze.management.backends import scheduler as sched_mod
 
     if sched_mod.croniter is not None:
         pytest.skip("croniter is installed; skipping absence test")
@@ -206,6 +212,7 @@ def test_scheduler_set_enabled_unknown_raises():
 # ---------------------------------------------------------------------------
 # Dispatch — integration with FakeManager
 # ---------------------------------------------------------------------------
+
 
 def test_scheduler_dispatches_due_entry():
     async def _run():
@@ -258,6 +265,7 @@ def test_scheduler_request_run_failure():
 
 def test_scheduler_timeout_triggers_cancel():
     """An entry with a very short timeout must cancel its pipeline."""
+
     async def _run():
         class SlowManager(FakeManager):
             def start_pipeline(self, pid):
@@ -295,6 +303,7 @@ def test_scheduler_timeout_triggers_cancel():
 # ---------------------------------------------------------------------------
 # summaries / report
 # ---------------------------------------------------------------------------
+
 
 def test_summaries_shape():
     async def _run():
@@ -335,6 +344,7 @@ def test_entry_report_for_unknown_returns_empty():
 # Reschedule semantics (with injected clock)
 # ---------------------------------------------------------------------------
 
+
 def test_reschedule_interval_advances_by_interval():
     async def _run():
         fake_now = [100.0]
@@ -364,6 +374,7 @@ def test_reschedule_ttl_uses_half_threshold():
 
 def test_reschedule_ttl_floor_is_ten():
     """Small ttl_threshold still waits 10s minimum."""
+
     async def _run():
         fake_now = [100.0]
         s = Scheduler(FakeManager(), clock=lambda: fake_now[0])

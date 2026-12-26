@@ -45,9 +45,9 @@ def test_plan_creates_satellite_table(fake_warehouse, app_with_satellite):
         a for a in actions if isinstance(a, CreateTable) and a.table == "facts_s1"
     ]
     assert len(sat_actions) == 1
-    assert "entity_id" in sat_actions[0].columns
+    assert "id" in sat_actions[0].columns
     assert "valid_from" in sat_actions[0].columns
-    assert sat_actions[0].primary_key == ["entity_id", "valid_from"]
+    assert sat_actions[0].primary_key == ["id", "valid_from"]
 
 
 def test_plan_creates_add_column_for_new_field(fake_warehouse, app_with_satellite):

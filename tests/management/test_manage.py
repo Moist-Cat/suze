@@ -11,13 +11,12 @@ from suze.management.manage import (
     PipelineStatus,
     sync_run,
 )
-
-from conftest import TinySource, make_req
-
+from tests.management.conftest import make_req, TinySource
 
 # ---------------------------------------------------------------------------
 # register_pipeline — DAG structure
 # ---------------------------------------------------------------------------
+
 
 def test_register_pipeline_single_node(tiny_source):
     m = PipelineManager()
@@ -70,6 +69,7 @@ def test_execution_levels_diamond(tiny_source):
 # run_pipeline / status
 # ---------------------------------------------------------------------------
 
+
 def test_run_pipeline_completes(tiny_source):
     m = PipelineManager()
     pid = m.register_pipeline(make_req(tiny_source, request_id="t"))
@@ -95,6 +95,7 @@ def test_run_pipeline_propagates_failure(tiny_source):
 
         def _observer(self, req):
             from suze.meta.observe import get_observer
+
             return get_observer()
 
     m = PipelineManager()
@@ -114,6 +115,7 @@ def test_run_pipeline_propagates_failure(tiny_source):
 # pause / resume / cancel
 # ---------------------------------------------------------------------------
 
+
 def test_pause_requires_running(tiny_source):
     m = PipelineManager()
     m.register_pipeline(make_req(tiny_source, request_id="t"))
@@ -132,6 +134,7 @@ def test_cancel_pipeline_sets_status(tiny_source):
     class SlowSource(TinySource):
         async def fetch(self, req):
             from suze.meta.observe import get_observer
+
             obs = get_observer()
             if obs:
                 await obs.before_node(req)
@@ -163,6 +166,7 @@ def test_cancel_nonexistent_is_noop():
 # Status listeners
 # ---------------------------------------------------------------------------
 
+
 def test_status_listener_called_on_register(tiny_source):
     m = PipelineManager()
     events = []
@@ -185,6 +189,7 @@ def test_status_listener_exception_is_swallowed(tiny_source):
 # ---------------------------------------------------------------------------
 # get_* introspection
 # ---------------------------------------------------------------------------
+
 
 def test_get_pipeline_status(tiny_source):
     m = PipelineManager()
@@ -229,6 +234,7 @@ def test_node_details_missing_node_raises(tiny_source):
 # ---------------------------------------------------------------------------
 # sync_run — blocking convenience
 # ---------------------------------------------------------------------------
+
 
 def test_sync_run_happy_path(tiny_source):
     req = make_req(tiny_source, request_id="t")

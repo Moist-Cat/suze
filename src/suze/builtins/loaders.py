@@ -616,7 +616,7 @@ def flatten(
         if wanted is not None and name not in wanted:
             continue
         if not isinstance(records, list):
-            result.append(rec)
+            result.append(records)
         else:
             for rec in records:
                 result.append(rec)
