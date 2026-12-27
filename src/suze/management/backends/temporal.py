@@ -88,6 +88,8 @@ from temporalio.client import (
     ScheduleOverlapPolicy,
     SchedulePolicy,
     ScheduleSpec,
+    ScheduleUpdate,
+    ScheduleUpdateInput,
 )
 from temporalio.common import RetryPolicy
 from temporalio.worker import Worker
@@ -576,11 +578,8 @@ class TemporalCoordinator:
 
     @staticmethod
     async def _update_schedule(handle: ScheduleHandle, schedule: Schedule) -> None:
-        def _apply(update):
-            if hasattr(update, "schedule"):
-                update.schedule = schedule
-                return update
-            return schedule
+        def _apply(input: ScheduleUpdateInput) -> ScheduleUpdate:
+            return ScheduleUpdate(schedule=schedule)
 
         await handle.update(_apply)
 
@@ -588,7 +587,7 @@ class TemporalCoordinator:
         """Delete ``suze-*`` schedules not in ``known_ids`` for served queues."""
         assert self._client is not None
         try:
-            async for desc in self._client.list_schedules():
+            async for desc in await self._client.list_schedules():
                 sid = desc.id
                 if not sid.startswith("suze-"):
                     continue

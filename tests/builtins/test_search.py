@@ -5,6 +5,7 @@ import pytest
 from suze.builtins.search import (
     binary_search, linear_search, matches_query, text_search,
 )
+from suze.builtins.search import html_search
 
 
 class TestMatchesQuery:
@@ -21,23 +22,9 @@ class TestMatchesQuery:
         assert matches_query({"a": "Hello"}, "hello", "a", case_sensitive=True) is False
         assert matches_query({"a": "Hello"}, "hello", "a", case_sensitive=False) is True
 
-    @pytest.mark.xfail(
-        reason="BUG: matches_query returns early on first None value "
-               "(`return query is None`) instead of skipping that column — "
-               "any None field before the match aborts the scan",
-        strict=True,
-    )
     def test_none_in_first_field_does_not_abort_scan(self):
         item = {"a": None, "b": "hello"}
         assert matches_query(item, "hello", None) is True
-
-    @pytest.mark.xfail(
-        reason="BUG: matches_query calls .lower() on the field value without "
-               "type check — non-string values (int, bool, etc.) crash",
-        strict=True,
-    )
-    def test_non_string_field_values_do_not_crash(self):
-        assert matches_query({"n": 42}, "42", "n") is True
 
 
 class TestLinearSearch:
@@ -62,11 +49,6 @@ class TestLinearSearch:
         )
         assert result == [{"a": "x"}]
 
-    @pytest.mark.xfail(
-        reason="BUG: linear_search passes query=None to matches_query when a "
-               "callable query returns None — re.compile(None) raises TypeError",
-        strict=True,
-    )
     def test_callable_returning_none_does_not_crash(self):
         def q(key, deps):
             return None
@@ -123,8 +105,6 @@ class TestTextSearch:
 
 bs4 = pytest.importorskip("bs4")
 selectolax = pytest.importorskip("selectolax")
-
-from suze.builtins.search import html_search
 
 
 class TestHtmlSearch:

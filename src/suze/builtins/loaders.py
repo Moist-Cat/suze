@@ -26,12 +26,15 @@ from suze.core.retry import with_retry, RetryConfig
 from suze.meta.deps import requires
 
 
-logger = get_logger("loader")
+logger = get_logger("suze.builtins.loaders")
 
 
 # I/O
 # file system
-@requires("aiofiles", hint="pip install aiofiles # for suze.builtins.loaders.text_loader, default loader for text files")
+@requires(
+    "aiofiles",
+    hint="pip install aiofiles # for suze.builtins.loaders.text_loader, default loader for text files",
+)
 async def text_loader(file_path: Path) -> str:
     """Asynchronously loads a text file.
 
@@ -182,7 +185,9 @@ async def log_loader(file_path: Path):
 
 
 # db
-@requires("sqlalchemy", hint="pip install sqlalchemy # for suze.builtins.loader.db_loader")
+@requires(
+    "sqlalchemy", hint="pip install sqlalchemy # for suze.builtins.loader.db_loader"
+)
 async def db_loader(uri: str, query: str):
     engine = sqlalchemy.create_engine(uri)
 
@@ -281,10 +286,10 @@ class ConflictPolicy(str, Enum):
     ``IGNORE`` depend on the order of the fold (i.e. on source order).
     """
 
-    AGGREGATE = "aggregate"   # collect conflicting values into a list
-    OVERWRITE = "overwrite"   # incoming (right) value wins
-    IGNORE = "ignore"         # existing (left) value wins
-    RAISE = "raise"           # error on any field conflict
+    AGGREGATE = "aggregate"  # collect conflicting values into a list
+    OVERWRITE = "overwrite"  # incoming (right) value wins
+    IGNORE = "ignore"  # existing (left) value wins
+    RAISE = "raise"  # error on any field conflict
 
 
 #: Custom handler.  Receives ``(old_value, new_value, field, merged_record,
@@ -302,6 +307,7 @@ _SKIP = object()
 # ---------------------------------------------------------------------------
 # Internals
 # ---------------------------------------------------------------------------
+
 
 def _extract_key(
     record: Any,
@@ -324,13 +330,9 @@ def _extract_key(
 
     if on not in record:
         if on_missing == "error":
-            raise KeyError(
-                f"Key field {on!r} missing from {side!r} record: {record!r}"
-            )
+            raise KeyError(f"Key field {on!r} missing from {side!r} record: {record!r}")
         if on_missing == "skip":
-            logger.debug(
-                "Skipping %s record without key %r: %r", side, on, record
-            )
+            logger.debug("Skipping %s record without key %r: %r", side, on, record)
             return _SKIP
         if on_missing == "null":
             return None
@@ -343,18 +345,14 @@ def _extract_key(
                 f"Null key for field {on!r} in {side!r} record: {record!r}"
             )
         if on_missing == "skip":
-            logger.debug(
-                "Skipping %s record with null key %r: %r", side, on, record
-            )
+            logger.debug("Skipping %s record with null key %r: %r", side, on, record)
             return _SKIP
         return None
 
     try:
         hash(value)
     except TypeError as exc:
-        raise ValueError(
-            f"Key field {on!r} must be hashable, got {value!r}"
-        ) from exc
+        raise ValueError(f"Key field {on!r} must be hashable, got {value!r}") from exc
 
     return value
 
@@ -425,6 +423,7 @@ def _merge_pair(
 # Binary join
 # ---------------------------------------------------------------------------
 
+
 def join_two(
     left: Sequence[dict],
     right: Sequence[dict],
@@ -493,9 +492,7 @@ def join_two(
         if matches:
             for ridx, rrec in matches:
                 matched_right.add(ridx)
-                result.append(
-                    _merge_pair(lrec, rrec, on, conflict, conflict_per_field)
-                )
+                result.append(_merge_pair(lrec, rrec, on, conflict, conflict_per_field))
         elif how in ("left", "outer"):
             # Unmatched left record — appears as-is (null keys included)
             result.append(dict(lrec))
@@ -511,6 +508,7 @@ def join_two(
 # ---------------------------------------------------------------------------
 # N-way fold
 # ---------------------------------------------------------------------------
+
 
 def merge_all(
     sources: Mapping[str, Sequence[dict]],
@@ -547,13 +545,11 @@ def merge_all(
           ``functools.reduce`` — that is the escape hatch.
     """
     if not sources:
-        return sources
+        return []
     if master is None:
         master = next(iter(sources))
     if master not in sources:
-        raise KeyError(
-            f"Master source {master!r} not in sources: {list(sources)}"
-        )
+        raise KeyError(f"Master source {master!r} not in sources: {list(sources)}")
     if how == "right":
         raise ValueError(
             "merge_all does not support how='right'; "
@@ -578,16 +574,17 @@ def merge_all(
 
     return acc
 
+
 # ---------------------------------------------------------------------------
 # Preprocessing / flattening escape hatches
 # ---------------------------------------------------------------------------
+
 
 def select(
     sources: Mapping[str, Sequence[dict]],
     keys: Iterable[str],
 ) -> dict[str, list[dict]]:
-    """Filter ``sources`` to the given identifiers.
-    """
+    """Filter ``sources`` to the given identifiers."""
     wanted = set(keys)
     return {k: list(v) for k, v in sources.items() if k in wanted}
 

@@ -13,6 +13,11 @@ from suze.warehouse.reconstruct import (
     model_for_columns,
 )
 
+from suze.warehouse.backends.postgres import _postgres_type_map
+
+# serves as a generic type map
+TM = _postgres_type_map()
+
 
 class Address(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -47,55 +52,50 @@ class NestedColumnarModel(CoreItem):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_roundtrip_simple():
     original = SimpleModel(id="1", count=42, label="hi")
     flat = flatten_model(original)
-    recovered = model_for_columns(SimpleModel, flat)
+    recovered = model_for_columns(SimpleModel, flat, type_map=TM)
     assert recovered == original
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_roundtrip_optional_with_values():
     original = OptionalModel(id="1", count=5, label="x")
     flat = flatten_model(original)
-    recovered = model_for_columns(OptionalModel, flat)
+    recovered = model_for_columns(OptionalModel, flat, type_map=TM)
     assert recovered == original
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_roundtrip_optional_with_nones():
     original = OptionalModel(id="1")
     flat = flatten_model(original)
-    recovered = model_for_columns(OptionalModel, flat)
+    recovered = model_for_columns(OptionalModel, flat, type_map=TM)
     assert recovered == original
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_roundtrip_json_dict_field():
     original = DictModel(id="1", data={"a": 1, "b": 2})
     flat = flatten_model(original)
     # Simulate Postgres JSONB — data comes back as a dict
-    recovered = model_for_columns(DictModel, flat)
+    recovered = model_for_columns(DictModel, flat, type_map=TM)
     assert recovered == original
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
+# kind of postgres-specific?
 def test_roundtrip_nested_json():
     original = NestedModel(id="1", address=Address(street="s", city="c"))
     flat = flatten_model(original)
     # In Postgres, JSONB round-trips as dict
-    recovered = model_for_columns(NestedModel, flat)
+    recovered = model_for_columns(NestedModel, flat, type_map=TM)
     assert recovered == original
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_roundtrip_nested_columnar():
     """Columnar flattened nested survives round-trip."""
     original = NestedColumnarModel(id="1", address=Address(street="s", city="c"))
     flat = flatten_model(original, columnar_fields={"address"})
     recovered = model_for_columns(
-        NestedColumnarModel, flat, columnar_fields={"address"}
+        NestedColumnarModel, flat, columnar_fields={"address"}, type_map=TM
     )
     assert recovered == original
 
@@ -105,7 +105,6 @@ def test_roundtrip_nested_columnar():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_json_string_decoded_for_dict_field():
     row = {
         "id": "1",
@@ -115,11 +114,10 @@ def test_json_string_decoded_for_dict_field():
         "quarantined": False,
         "warnings": [],
     }
-    recovered = model_for_columns(DictModel, row)
+    recovered = model_for_columns(DictModel, row, type_map=TM)
     assert recovered.data == {"a": 1, "b": 2}
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_json_string_decoded_for_nested_model():
     row = {
         "id": "1",
@@ -127,11 +125,10 @@ def test_json_string_decoded_for_nested_model():
         "quarantined": False,
         "warnings": [],
     }
-    recovered = model_for_columns(NestedModel, row)
+    recovered = model_for_columns(NestedModel, row, type_map=TM)
     assert recovered.address == Address(street="s", city="c")
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_non_json_field_not_decoded():
     row = {
         "id": "1",
@@ -140,18 +137,17 @@ def test_non_json_field_not_decoded():
         "quarantined": False,
         "warnings": [],
     }
-    recovered = model_for_columns(SimpleModel, row)
+    recovered = model_for_columns(SimpleModel, row, type_map=TM)
     assert recovered.label == '{"not": "json"}'
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_invalid_json_string_leaves_raw_value():
     row = {
         "id": "1",
         "address": "not valid json",
     }
     with pytest.raises(ColumnDecodingError):
-        model_for_columns(NestedModel, row)
+        model_for_columns(NestedModel, row, type_map=TM)
 
 
 # ---------------------------------------------------------------------------
@@ -159,26 +155,23 @@ def test_invalid_json_string_leaves_raw_value():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_missing_column_raises():
     row = {"id": "1", "count": 5}  # label missing
     with pytest.raises(ColumnDecodingError, match="missing"):
-        model_for_columns(SimpleModel, row)
+        model_for_columns(SimpleModel, row, type_map=TM)
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_invalid_value_raises():
     row = {"id": "1", "count": "not-an-int", "label": "ok"}
     with pytest.raises(ColumnDecodingError):
-        model_for_columns(SimpleModel, row)
+        model_for_columns(SimpleModel, row, type_map=TM)
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_extra_keys_ignored():
     """Pydantic's extra='forbid' catches these via ValidationError → ColumnDecodingError."""
     row = {"id": "1", "count": 5, "label": "ok", "bogus": 99}
     with pytest.raises(ColumnDecodingError):
-        model_for_columns(SimpleModel, row)
+        model_for_columns(SimpleModel, row, type_map=TM)
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +179,6 @@ def test_extra_keys_ignored():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_jsonb_nested_with_extra_keys_raises():
     row = {
         "id": "1",
@@ -195,10 +187,9 @@ def test_jsonb_nested_with_extra_keys_raises():
         "warnings": [],
     }
     with pytest.raises(ColumnDecodingError, match="not in Address"):
-        model_for_columns(NestedModel, row)
+        model_for_columns(NestedModel, row, type_map=TM)
 
 
-@pytest.mark.xfail(reason="entity_id -> id")
 def test_jsonb_list_of_model_with_extra_keys_raises():
     class Item(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -214,7 +205,7 @@ def test_jsonb_list_of_model_with_extra_keys_raises():
         "warnings": [],
     }
     with pytest.raises(ColumnDecodingError, match="not in Item"):
-        model_for_columns(ListModel, row)
+        model_for_columns(ListModel, row, type_map=TM)
 
 
 # ---------------------------------------------------------------------------

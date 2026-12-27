@@ -213,6 +213,9 @@ def validate_stage(data, dependencies, *, model=None, on_error="raise", **kwargs
     if not report.ok:
         if on_error == "raise":
             raise SchemaError(report)
-        if on_error == "collect":
+        elif on_error == "collect":
             logger.warning(str(report))
+        else:
+            if on_error != "skip":
+                raise ValueError("`on_error` should be one of raise|collect|skip")
     return good

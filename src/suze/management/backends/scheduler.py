@@ -546,7 +546,7 @@ class Scheduler:
             "active": list(self._active.keys()),
             "entries": {
                 pid: {
-                    "trigger": e.trigger,
+                    "trigger": e.trigger.value,
                     "cost": e.cost,
                     "next_check": e.next_check,
                     "last_run": e.last_run,

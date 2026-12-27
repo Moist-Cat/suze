@@ -193,10 +193,10 @@ class TestMergeLoader:
     def test_empty_data_dict(self):
         """Test merge with empty input dictionary."""
         result = merge_all({}, on="id")
-        assert result == {}
+        assert result == []
 
         result_no_target = merge_all({}, on=None)
-        assert result_no_target == {}
+        assert result_no_target == []
 
     def test_single_source(self):
         """Test merge with only one data source."""

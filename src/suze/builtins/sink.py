@@ -157,6 +157,7 @@ class MultiSink(Sink):
 from suze.builtins.codecs import Codec
 from suze.builtins.storage import LocalStorage, Storage
 
+
 async def pipe_sink(data: Any, dependencies=None, sink=None, **kwargs) -> Any:
     """Exit stage.
 

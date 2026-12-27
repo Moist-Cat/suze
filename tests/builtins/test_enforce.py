@@ -92,12 +92,6 @@ class TestValidateStage:
                 None, model=RowList, on_error="raise",
             )
 
-    @pytest.mark.xfail(
-        reason="BUG: validate_stage with an unknown on_error value silently "
-               "drops invalid rows (falls through both branches) instead of "
-               "raising a config error",
-        strict=True,
-    )
     def test_unknown_on_error_rejected(self):
         with pytest.raises(ValueError, match="on_error"):
             validate_stage(

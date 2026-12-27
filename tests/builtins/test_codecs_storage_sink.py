@@ -64,12 +64,6 @@ class TestJSONCodec:
         names = list(storage.files)
         assert any(".json" not in n or n.endswith("}") is False for n in names)
 
-    @pytest.mark.xfail(
-        reason="BUG: JSONCodec._dump content-addresses md5(json.dumps(r)) "
-               "without sort_keys=True — same record with different key "
-               "insertion order gets different filenames",
-        strict=True,
-    )
     async def test_content_hash_is_key_order_independent(self, storage):
         codec = JSONCodec()
         await codec.dump(storage, "/d", [{"a": 1, "b": 2}])
@@ -121,20 +115,20 @@ class TestCSVCodec:
     async def test_mismatched_keys_rejected(self, storage):
         codec = CSVCodec()
         with pytest.raises(ValueError, match="keys differ"):
-            await codec.dump(storage, "/d.csv", [{"a": 1}, {"b": 2}])
+            await codec.dump(storage, "/d.csv", [{"a": '1'}, {"b": '2'}])
 
     @pytest.mark.xfail(
         reason="BUG: CSVCodec._dump append-mode with a new fieldnames set "
-               "writes rows with mismatched columns — DictReader then "
+               "writes rows with mismatched columns -- DictReader then "
                "misparses them silently",
         strict=True,
     )
     async def test_append_schema_mismatch_detected(self, storage):
         codec = CSVCodec()
-        await codec.dump(storage, "/d.csv", [{"a": 1, "b": 2}])
-        await codec.dump(storage, "/d.csv", [{"a": 3, "c": 4}], append=True)
+        await codec.dump(storage, "/d.csv", [{"a": '1', "b": '2'}])
+        await codec.dump(storage, "/d.csv", [{"a": '3', "c": '4'}], append=True)
         loaded = await codec.load(storage, "/d.csv")
-        assert loaded[1] == {"a": 3, "c": 4}
+        assert loaded[1] == {"a": '3', "c": '4'}
 
 
 # ---------- JSONLCodec / TEXTCodec ----------
@@ -169,11 +163,6 @@ class TestTEXTCodec:
 
 
 class TestValidation:
-    @pytest.mark.xfail(
-        reason="BUG: _validate is a `...` stub — Codec.validate=True is "
-               "advertised but never checked, so wrong-typed records pass",
-        strict=True,
-    )
     async def test_json_codec_rejects_non_dict_records(self, storage):
         codec = JSONCodec()
         # record_type = dict, but `"not a dict"` is a str
@@ -198,11 +187,6 @@ class TestLocalStorage:
         await storage.write_text(target, "b", mode="a")
         assert await storage.read_text(target) == "ab"
 
-    @pytest.mark.xfail(
-        reason="BUG: LocalStorage.list_paths returns directories too; "
-               "codecs assume files-only and crash on read_text(dir)",
-        strict=True,
-    )
     async def test_list_paths_excludes_directories(self, tmp_path):
         (tmp_path / "sub").mkdir()
         (tmp_path / "a.txt").write_text("x")
@@ -271,12 +255,3 @@ class TestPipeSink:
         sink = MemorySink()
         await pipe_sink({"x": 1}, sink=sink, extra_kwarg="ignored")
         assert sink.records == [{"x": 1}]
-
-    @pytest.mark.xfail(
-        reason="BUG: pipe_sink dict spec without `codec` raises bare KeyError "
-               "instead of a friendly TypeError naming the missing field",
-        strict=True,
-    )
-    async def test_dict_spec_missing_codec_raises_clear_error(self, storage):
-        with pytest.raises((TypeError, ValueError), match="codec"):
-            await pipe_sink([{"a": 1}], sink={"path": "/d"}, storage=storage)

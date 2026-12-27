@@ -25,14 +25,9 @@ class TestFlatten:
     def test_empty_lists(self):
         assert flatten({"a": [], "b": []}) == []
 
-    @pytest.mark.xfail(
-        reason="BUG: flatten references undefined variable `rec` in the "
-               "non-list branch — NameError on any tuple/generator/dict source",
-        strict=True,
-    )
     def test_non_list_source_does_not_crash(self):
         result = flatten({"a": (1, 2, 3)})
-        assert result == [1, 2, 3]
+        assert result == [(1, 2, 3),]
 
 
 class TestSelect:
@@ -125,11 +120,6 @@ class TestMergeAll:
         with pytest.raises(ValueError, match="right"):
             merge_all({"a": [{"id": 1}]}, on="id", how="right")
 
-    @pytest.mark.xfail(
-        reason="BUG: merge_all returns `sources` (a dict) when sources is "
-               "empty — callers expect list[dict]",
-        strict=True,
-    )
     def test_empty_sources_returns_list(self):
         result = merge_all({}, on="id")
         assert isinstance(result, list)

@@ -29,6 +29,9 @@ def matches_query(
     case_sensitive=False,
 ) -> bool:
     del dependencies  # default doesn't use it
+    if query is None:
+        return True
+
     accessor = accessor or item.__getitem__
     if key:
         search_columns = [key]
@@ -43,8 +46,8 @@ def matches_query(
 
     for column in search_columns:
         val = accessor(column)
-        if val is None:
-            return query is None
+        if val is None or not isinstance(val, str):
+            continue
         if not case_sensitive:
             val = val.lower()
 
@@ -138,13 +141,10 @@ def binary_search(data, dependencies, query: Any = None, key: str = None):
 _VALID_BUILDERS = ("bs4", "selectolax")
 
 
-@requires(
-    lambda p: ("selectolax",) if p.get("tree_builder") != "bs4" else ("bs4",)
-)
+@requires(lambda p: ("selectolax",) if p.get("tree_builder") != "bs4" else ("bs4",))
 def html_search(
     data: str | list[str],
     dependencies,
-    *args,
     get_attrs=None,
     search_attrs=None,
     query=None,
@@ -159,7 +159,7 @@ def html_search(
 
     tree_builder: "bs4" (default, backward compatible) or "selectolax".
 
-    With selectolax, `args` must be tag names and `kwargs` must be
+    With selectolax, the 'name` kwarg be a tag name and `kwargs` must be
     CSS-expressible attributes (string values or True for existence).
     Regexes / callables / lists fall back to a manual predicate scan
     (correct but slower than native CSS).
@@ -169,7 +169,7 @@ def html_search(
     if tree_builder not in _VALID_BUILDERS:
         raise ValueError(f"tree_builder must be one of {_VALID_BUILDERS}")
 
-    if not args and not kwargs and not get_attrs:
+    if not kwargs and not get_attrs:
         return data
 
     get_text = "full_text"
@@ -202,7 +202,7 @@ def html_search(
     results: list = []
     for page in data:
         tree = _parse_tree(page, tree_builder, bs4_parser)
-        res = _tree_find_all(tree, tree_builder, *args, **kwargs)
+        res = _tree_find_all(tree, tree_builder, **kwargs)
 
         if not res and fill:
             results.append({})
@@ -256,7 +256,13 @@ def _tree_text(item, tree_builder: str) -> str:
     return item.text if tree_builder == "bs4" else item.text()
 
 
-def _tree_find_all(tree, tree_builder: str, *args, **kwargs):
+def _tree_find_all(tree, tree_builder: str, **kwargs):
+    name = kwargs.pop("name", None)
+    if name is None:
+        args = []
+    else:
+        args = [name]
+
     if tree_builder == "bs4":
         return tree.find_all(*args, **kwargs)
     selector = _css_from_find_args(args, kwargs)
@@ -270,11 +276,7 @@ def _css_from_find_args(args, kwargs):
     tag_parts: list[str] = []
     # do not modify params
     kwargs = kwargs.copy()
-    name = kwargs.pop("name", None)
-    extra = []
-    if name is not None:
-        extra = [name]
-    for a in list(args) + extra:
+    for a in list(args):
         if isinstance(a, str):
             tag_parts.append(a)
         elif isinstance(a, (list, tuple)):

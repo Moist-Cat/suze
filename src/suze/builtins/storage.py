@@ -1,4 +1,3 @@
-# storage.py
 from __future__ import annotations
 import asyncio
 from pathlib import Path
@@ -8,6 +7,7 @@ try:
     import aiofiles
 except ImportError:
     aiofiles = None
+
 
 @runtime_checkable
 class Storage(Protocol):
@@ -33,7 +33,7 @@ class LocalStorage:
         return Path(path).exists()
 
     async def list_paths(self, path, glob="*"):
-        return [str(p) for p in Path(path).glob(glob)]
+        return [str(p) for p in Path(path).glob(glob) if p.is_file()]
 
     async def mkdir(self, path):
         Path(path).mkdir(parents=True, exist_ok=True)
@@ -41,6 +41,7 @@ class LocalStorage:
 
 class S3Storage:
     """State is *config*: client + bucket + prefix. No per-write state."""
+
     def __init__(self, client, bucket: str, prefix: str = ""):
         self.client = client  # aioboto3 / aiobotocore client
         self.bucket = bucket
@@ -71,10 +72,11 @@ class S3Storage:
         prefix = self._key(path.rstrip("/") + "/")
         resp = await self.client.list_objects_v2(Bucket=self.bucket, Prefix=prefix)
         # glob is path-local; keys are relative to the prefix
-        keys = [o["Key"][len(self.prefix):] for o in resp.get("Contents", [])]
+        keys = [o["Key"][len(self.prefix) :] for o in resp.get("Contents", [])]
         if glob in ("*", "*.*"):
             return keys
         from fnmatch import fnmatch
+
         return [k for k in keys if fnmatch(Path(k).name, glob)]
 
     async def mkdir(self, path):
