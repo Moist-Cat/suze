@@ -63,7 +63,7 @@ test = [
     "hypothesis",
 ]
 all = [
-    "moist-suze[http,files,warehouse,schedulers]",
+    "suze[http,files,warehouse,schedulers]",
 ]
 
 

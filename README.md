@@ -77,11 +77,11 @@ disappear.
 ## Install
 
 ```bash
-pip install moist-suze
+pip install suze
 # optional extras
-pip install "moist-suze[schedulers]"      # TemporalCoordinator
-pip install "moist-suze[http]"            # aiohttp, for WebDataSource
-pip install "moist-suze[all]"             # Install all optional dependencies
+pip install "suze[schedulers]"      # TemporalCoordinator
+pip install "suze[http]"            # aiohttp, for WebDataSource
+pip install "suze[all]"             # Install all optional dependencies
 ```
 
 `suze` has a lot of optional extras. If you have multiple pipelines that share a codebase, you might want to define a `suze.toml` file and use `suze freeze --config suze.toml` to collect all the optional dependencies.
@@ -105,7 +105,7 @@ timeout_seconds = 300
 
 ## 30-second example
 
-Make sure you installed `suze` via `pip install moist-suze[all]` or at least `pip install moist-suze[http]`.
+Make sure you installed `suze` via `pip install suze[all]` or at least `pip install suze[http]`.
 
 ```python
 import asyncio
