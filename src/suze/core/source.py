@@ -59,6 +59,7 @@ from suze.builtins.loaders import (
     csv_loader,
     log_loader,
     http_loader,
+    pipe_loader,
 )
 from suze.builtins.transform import drop_transform, rename_transform
 from suze.builtins.utils import rolling_hash
@@ -191,6 +192,7 @@ class DataSource(ABC):
         for stage_name in default_stages:
             self.register_stage(stage_name)
 
+        self.regs["load"].register("default", pipe_loader)
         self.regs["validate"].register("default", validate_stage)
         self.regs["drop"].register("default", drop_transform)
         self.regs["rename"].register("default", rename_transform)

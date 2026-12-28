@@ -23,6 +23,9 @@ except ImportError:
 
 from suze.meta.deps import requires
 
+from suze.builtins.codecs import Codec
+from suze.builtins.storage import LocalStorage, Storage
+
 
 class Sink:
     async def write(self, data: Any) -> Any: ...
@@ -153,18 +156,14 @@ class MultiSink(Sink):
         return data
 
 
-# sink.py (excerpt)
-from suze.builtins.codecs import Codec
-from suze.builtins.storage import LocalStorage, Storage
-
-
-async def pipe_sink(data: Any, dependencies=None, sink=None, **kwargs) -> Any:
+async def pipe_sink(
+    data: Any, dependencies=None, sink=None, codec=None, **kwargs
+) -> Any:
     """Exit stage.
 
     `sink` accepts:
       - None         → pass through
       - Codec        → dump(data) using `path`, `storage` from kwargs
-      - dict         → {"codec": Codec, "path": ..., "storage": ..., **params}
       - Sink         → legacy, calls .write(data, **kwargs)
       - Callable     → awaited with data
     """
@@ -172,10 +171,10 @@ async def pipe_sink(data: Any, dependencies=None, sink=None, **kwargs) -> Any:
         return data
 
     # preferred: codec + kwargs
-    if isinstance(sink, Codec):
+    if isinstance(codec, Codec):
         storage: Storage = kwargs.pop("storage", None) or LocalStorage()
         path = kwargs.pop("path")
-        await sink.dump(storage, path, data, **kwargs)
+        await codec.dump(storage, path, data, **kwargs)
         return data
 
     # legacy / escape hatches

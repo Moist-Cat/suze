@@ -21,6 +21,7 @@ for name in ("aiohttp", "aiofiles", "sqlalchemy"):
     except ImportError:
         pass
 
+from suze.builtins.codecs import Codec
 from suze.meta.log import get_logger
 from suze.core.retry import with_retry, RetryConfig
 from suze.meta.deps import requires
@@ -276,6 +277,23 @@ async def http_loader(
     except Exception as e:
         logger.error(f"HTTP request failed for {url}: {str(e)}")
         raise
+
+
+# general
+
+
+async def pipe_loader(dependencies=None, codec=None, **kwargs) -> Any:
+    """Enter stage.
+
+    `loader` accepts:
+      - Codec        → load(data) using `path`, `storage` from kwargs
+    """
+    # preferred: codec + kwargs
+    if isinstance(codec, Codec):
+        storage: Storage = kwargs.pop("storage", None) or LocalStorage()
+        path = kwargs.pop("path")
+        return await codec.load(storage, path, **kwargs)
+    raise TypeError(f"Unsupported loader: {type(loader).__name__}")
 
 
 # in memory

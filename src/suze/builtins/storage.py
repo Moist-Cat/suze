@@ -1,7 +1,7 @@
 from __future__ import annotations
 import asyncio
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from fnmatch import fnmatch
 
 try:
     import aiofiles
@@ -9,24 +9,54 @@ except ImportError:
     aiofiles = None
 
 
-@runtime_checkable
-class Storage(Protocol):
-    async def read_text(self, path: str) -> str: ...
+class Storage:
+    async def read_text(self, path: str, mode: str = "r") -> str: ...
     async def write_text(self, path: str, content: str, *, mode: str = "w") -> None: ...
     async def exists(self, path: str) -> bool: ...
     async def list_paths(self, path: str, glob: str = "*") -> list[str]: ...
     async def mkdir(self, path: str) -> None: ...
 
+    async def read_file(self, path, binary: bool = False):
+        return self.read_text(path, "r" if not binary else "rb")
 
-class LocalStorage:
-    async def read_text(self, path):
-        async with aiofiles.open(path, "r", encoding="utf8") as f:
+    async def write_file(self, path, content, binary: bool = False):
+        self.write_text(path, content, "w" if not binary else "wb")
+
+    def _create_batch(fn, glob="*", max_concurrency: int = 50):
+        sem = asyncio.Semaphore(max_concurrency)
+
+        async def _limited(path: Path):
+            async with sem:
+                return await fn(path)
+
+        reqs = [_limited(p) for p in self.list_paths(path, glob)]
+        return reqs
+
+    async def read_dir(self, path, glob="*", max_concurrency: int = 50):
+        data = await asyncio.gather(
+            *self._create_batch(self.read_text, glob, max_concurrency)
+        )
+        return data
+
+    async def write_dir(self, path, glob="*", max_concurrency: int = 50):
+        await asyncio.gather(
+            *self._create_batch(self.write_text, glob, max_concurrency)
+        )
+        return data
+
+    def __str__(self):
+        return self.__class__.__name__
+
+
+class LocalStorage(Storage):
+    async def read_text(self, path, mode="r"):
+        encoding = {"encoding": "utf8"} if not mode.endswith("b") else {}
+        async with aiofiles.open(path, mode, **encoding) as f:
             return await f.read()
 
     async def write_text(self, path, content, *, mode="w"):
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        async with aiofiles.open(path, mode, encoding="utf8") as f:
+        encoding = {"encoding": "utf8"} if not mode.endswith("b") else {}
+        async with aiofiles.open(path, mode, **encoding) as f:
             await f.write(content)
 
     async def exists(self, path):
@@ -39,7 +69,7 @@ class LocalStorage:
         Path(path).mkdir(parents=True, exist_ok=True)
 
 
-class S3Storage:
+class S3Storage(Storage):
     """State is *config*: client + bucket + prefix. No per-write state."""
 
     def __init__(self, client, bucket: str, prefix: str = ""):
@@ -75,7 +105,6 @@ class S3Storage:
         keys = [o["Key"][len(self.prefix) :] for o in resp.get("Contents", [])]
         if glob in ("*", "*.*"):
             return keys
-        from fnmatch import fnmatch
 
         return [k for k in keys if fnmatch(Path(k).name, glob)]
 
