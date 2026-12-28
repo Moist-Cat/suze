@@ -1,6 +1,6 @@
 [project]
 name = "suze"
-version = "0.1.0"
+version = "0.1.1"
 description = "All-in-one orchestrator. Build I/O bound pipelines that are safe to run twice."
 readme = "README.md"
 license = {text = "MIT"}
