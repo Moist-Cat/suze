@@ -49,7 +49,7 @@ APP_VERBOSE_NAME = root_name.verbose_name
 BASE_DIR = Path(__file__).parent
 CACHE_DIR = Path(os.getenv(cachedir_var.render("env"), BASE_DIR / "cache"))
 DEBUG = os.getenv(debug_var.render("env"), "false").lower() == "true"
-DISABLE = os.getenv(disable_var.render("env"), "false").lower() == "true"
+DISABLE = os.getenv(disable_var.render("env"), "true").lower() == "true"
 
 # -- OTel init ---------------------------------------------------------------
 _otel_initialized = False
