@@ -111,24 +111,24 @@ class TestHtmlSearch:
     def test_bs4_basic(self):
         html = "<html><body><a href='x'>text</a></body></html>"
         result = html_search(
-            html, None, "a", get_attrs=["href"], tree_builder="bs4"
+            html, None, name="a", get_attrs=["href"], tree_builder="bs4"
         )
         assert result == [{"href": "x"}]
 
     def test_selectolax_basic(self):
         html = "<html><body><a href='x'>text</a></body></html>"
         result = html_search(
-            html, None, "a", get_attrs=["href"], tree_builder="selectolax"
+            html, None, name="a", get_attrs=["href"], tree_builder="selectolax"
         )
         assert result == [{"href": "x"}]
 
     def test_fill_when_no_matches(self):
         html = "<div></div>"
         result = html_search(
-            html, None, "a", get_attrs=["href"], fill=True, tree_builder="bs4"
+            html, None, name="a", get_attrs=["href"], fill=True, tree_builder="bs4"
         )
         assert result == [{}]
 
     def test_invalid_tree_builder_raises(self):
         with pytest.raises(ValueError, match="tree_builder"):
-            html_search("<div/>", None, "a", tree_builder="nonsense")
+            html_search("<div/>", None, name="a", tree_builder="nonsense")
