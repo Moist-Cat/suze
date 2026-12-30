@@ -8,6 +8,8 @@ try:
 except ImportError:
     aiofiles = None
 
+from suze.meta.deps import requires
+
 
 class Storage:
     # ---- text ----
@@ -113,6 +115,9 @@ class MemoryStorage(Storage):
         self.dirs.add(str(path))
 
 
+@requires(
+    "aiofiles", hint="pip install aiofiles # for suze.builtins.storage.LocalStorage"
+)
 class LocalStorage(Storage):
     async def read_text(self, path, mode="r"):
         encoding = {"encoding": "utf8"} if not mode.endswith("b") else {}

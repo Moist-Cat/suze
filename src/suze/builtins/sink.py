@@ -17,13 +17,6 @@ from typing import Any, Callable, Protocol, runtime_checkable, Sequence
 from hashlib import md5
 from functools import partial
 
-try:
-    import aiofiles
-except ImportError:
-    pass
-
-from suze.meta.deps import requires
-
 from suze.builtins.storage import LocalStorage, Storage
 from suze.builtins.formats import Format, JSON, TEXT
 from suze.builtins.file_io import FileSink

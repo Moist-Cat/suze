@@ -17,7 +17,7 @@ import importlib
 import inspect
 import logging
 
-for name in ("aiohttp", "aiofiles", "sqlalchemy"):
+for name in ("aiohttp",):
     try:
         globals()[name] = importlib.import_module(name)
     except ImportError:
@@ -31,19 +31,6 @@ from suze.builtins.file_io import FileLoader
 from suze.builtins.storage import LocalStorage, Storage
 
 logger = get_logger("suze.builtins.loaders")
-
-
-# db
-@requires(
-    "sqlalchemy", hint="pip install sqlalchemy # for suze.builtins.loader.db_loader"
-)
-async def db_loader(uri: str, query: str):
-    engine = sqlalchemy.create_engine(uri)
-
-    with engine.begin() as conn:
-        conn.execute(sqlalchemy.text("SET TRANSACTION READ ONLY"))
-        result = conn.execute(sqlalchemy.text(query))
-        return [dict(row._mapping) for row in result]
 
 
 # net

@@ -7,8 +7,13 @@ import math
 import csv
 from abc import ABC, abstractmethod
 
-import pyarrow as pa
-import pyarrow.parquet as pq
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except ImportError:
+    pa, pq = None, None
+
+from suze.meta.deps import requires
 
 
 class Format(ABC):
@@ -170,6 +175,9 @@ class CSVFormat(Format):
         )
 
 
+@requires(
+    "pyarrow", hint="pip install pyarrow # for suze.builtins.formats.ParquetFormat"
+)
 class ParquetFormat(Format):
     """Arrow-backed. Lossless for the declared Python types; the caveat is
     that dict *shape* must be consistent across rows (Arrow columns are typed)."""
