@@ -162,21 +162,3 @@ def test_dependency_dict_size(n_unique):
         request_id="root",
     )
     asyncio.run(root_ds.fetch(root))
-
-
-# ---------------------------------------------------------------------------
-# P20 — File extension mapping (imported here to avoid circular deps)
-# ---------------------------------------------------------------------------
-
-
-@given(ext=st.sampled_from(["txt", "json", "csv", "tsv", "log", "unknown", ""]))
-@settings(max_examples=30)
-def test_file_extension_mapping(ext):
-    from suze.core.source import FileDataSource
-    from pathlib import Path
-
-    ds = FileDataSource(source_id="file")
-    path = Path(f"x.{ext}" if ext else "x")
-    result = asyncio.run(ds.get_load_type({"file_path": path}, {}))
-    expected = ext if ext else "txt"
-    assert result == expected

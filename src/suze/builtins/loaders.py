@@ -11,8 +11,10 @@ from collections import defaultdict
 from enum import Enum
 from pathlib import Path
 import asyncio
+from functools import partial
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import importlib
+import inspect
 import logging
 
 for name in ("aiohttp", "aiofiles", "sqlalchemy"):
@@ -21,168 +23,14 @@ for name in ("aiohttp", "aiofiles", "sqlalchemy"):
     except ImportError:
         pass
 
-from suze.builtins.codecs import Codec
 from suze.meta.log import get_logger
 from suze.core.retry import with_retry, RetryConfig
 from suze.meta.deps import requires
-
+from suze.builtins.formats import Format, JSON, TEXT
+from suze.builtins.file_io import FileLoader
+from suze.builtins.storage import LocalStorage, Storage
 
 logger = get_logger("suze.builtins.loaders")
-
-
-# I/O
-# file system
-@requires(
-    "aiofiles",
-    hint="pip install aiofiles # for suze.builtins.loaders.text_loader, default loader for text files",
-)
-async def text_loader(file_path: Path) -> str:
-    """Asynchronously loads a text file.
-
-    Args:
-        file_path: Path to the text file to load.
-
-    Returns:
-        The file contents as a string.
-
-    Raises:
-        IOError: If the file cannot be read.
-
-    Example:
-        >>> content = await text_loader(Path("data.txt"))
-    """
-    logger.debug(f"Loading text file: {file_path}")
-    try:
-        async with aiofiles.open(file_path, mode="r", encoding="utf8") as fd:
-            return await fd.read()
-    except (IOError, UnicodeDecodeError) as e:
-        logger.error(f"Failed to read file {file_path}: {e}")
-        raise
-
-
-async def json_loader(file_path: Path):
-    """Asynchronously loads and parses a JSON file.
-
-    Args:
-        file_path: Path to the JSON file to load.
-
-    Returns:
-        Parsed JSON data (typically dict or list).
-
-    Raises:
-        IOError: If the file cannot be read.
-        json.JSONDecodeError: If the file contains invalid JSON.
-
-    Example:
-        >>> data = await json_loader(Path("config.json"))
-    """
-    logger.debug(f"Loading JSON file: {file_path}")
-    content = await text_loader(file_path)
-    try:
-        data = json.loads(content)
-        logger.debug(f"Successfully parsed JSON from {file_path}")
-        return data
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse JSON from {file_path}: {str(e)}")
-        raise
-
-
-async def mloader(file_path: Path, glob: str, loader, max_concurrency: int = 50):
-    logger.debug(
-        "Loading all files that match %s in %s with %s",
-        glob,
-        str(file_path),
-        loader.__name__,
-    )
-
-    sem = asyncio.Semaphore(max_concurrency)
-
-    async def _limited(path: Path):
-        async with sem:  # only N loaders in flight at once
-            return await loader(path)
-
-    reqs = [_limited(p) for p in file_path.glob(glob)]
-    data = await asyncio.gather(*reqs)
-    logger.debug("Successfully parsed data from %s", str(file_path))
-    return data
-
-
-async def tsv_loader(file_path: Path):
-    """Asynchronously loads and parses a TSV (Tab-Separated Values) file.
-
-    Args:
-        file_path: Path to the TSV file to load.
-
-    Returns:
-        List of dictionaries where each dictionary represents a row,
-        with column names as keys.
-
-    Raises:
-        IOError: If the file cannot be read.
-        csv.Error: If the TSV format is invalid.
-
-    Example:
-        >>> rows = await tsv_loader(Path("data.tsv"))
-        >>> # rows[0] = {'col1': 'value1', 'col2': 'value2', ...}
-    """
-    logger.debug(f"Loading TSV file: {file_path}")
-    content = await text_loader(file_path)
-    try:
-        data = list(csv.DictReader(content.splitlines(), delimiter="\t", quotechar='"'))
-        logger.debug(f"Successfully parsed {len(data)} rows from TSV file {file_path}")
-        return data
-    except Exception as e:
-        logger.error(f"Failed to parse TSV from {file_path}: {str(e)}")
-        raise
-
-
-async def csv_loader(file_path: Path):
-    """Asynchronously loads and parses a CSV (Comma-Separated Values) file.
-
-    Args:
-        file_path: Path to the CSV file to load.
-
-    Returns:
-        List of dictionaries where each dictionary represents a row,
-        with column names as keys. Uses comma as delimiter.
-
-    Raises:
-        IOError: If the file cannot be read.
-        csv.Error: If the CSV format is invalid.
-
-    Example:
-        >>> rows = await csv_loader(Path("data.csv"))
-        >>> # rows[0] = {'col1': 'value1', 'col2': 'value2', ...}
-    """
-    logger.debug(f"Loading CSV file: {file_path}")
-    content = await text_loader(file_path)
-    try:
-        data = list(csv.DictReader(content.splitlines(), quotechar='"'))
-        logger.debug(f"Successfully parsed {len(data)} rows from CSV file {file_path}")
-        return data
-    except Exception as e:
-        logger.error(f"Failed to parse CSV from {file_path}: {str(e)}")
-        raise
-
-
-async def log_loader(file_path: Path):
-    """Asynchronously loads a log file, splitting it into lines.
-
-    Args:
-        file_path: Path to the log file to load.
-
-    Returns:
-        List of strings, where each string is a line from the log file.
-
-    Example:
-        >>> lines = await log_loader(Path("app.log"))
-        >>> # lines = ['2023-01-01 INFO: Starting app', ...]
-    """
-    logger.debug(f"Loading log file: {file_path}")
-    content = await text_loader(file_path)
-    lines = content.splitlines()
-    logger.debug(f"Loaded {len(lines)} lines from log file {file_path}")
-    return lines
 
 
 # db
@@ -279,21 +127,38 @@ async def http_loader(
         raise
 
 
+class MultiLoader:
+    """Load from several formats (e.g., compressed data + raw data) in parallel."""
+
+    def __init__(self, *loaders):
+        self.loaders = loaders
+
+    async def load(self):
+        await asyncio.gather(*(s.load() for s in self.loaders))
+        return data
+
+
 # general
 
+local_storage = LocalStorage()
 
-async def pipe_loader(dependencies=None, codec=None, **kwargs) -> Any:
-    """Enter stage.
+JSONLoader = partial(FileLoader, format=JSON, storage=local_storage, glob="*")
+TEXTLoader = partial(FileLoader, format=TEXT, storage=local_storage, glob="*")
 
-    `loader` accepts:
-      - Codec        → load(data) using `path`, `storage` from kwargs
+
+async def pipe_loader(
+    dependencies=None,
+    loader=None,
+):
+    """Entry stage.
+
+    - `format=None`  → bronze: returns raw bytes (single file) or list[bytes] (glob).
+    - `format=Format` → silver: returns decoded records.
+    - `glob` set     → treat `path` as a directory.
     """
-    # preferred: codec + kwargs
-    if isinstance(codec, Codec):
-        storage: Storage = kwargs.pop("storage", None) or LocalStorage()
-        path = kwargs.pop("path")
-        return await codec.load(storage, path, **kwargs)
-    raise TypeError(f"Unsupported loader: {type(loader).__name__}")
+    if loader is None:
+        raise TypeError("pipe_loader requires `loader`")
+    return await loader.load()
 
 
 # in memory

@@ -403,7 +403,7 @@ class Daemon:
         state = self.manager.pipelines.get(pipeline_id)
         if state is None:
             raise KeyError(f"no pipeline: {pipeline_id}")
-        request = self.manager.request_map.get(state.tail_request_id)
+        request = self.manager._requests[pipeline_id].get(state.tail_request_id)
         if request is None:
             raise KeyError(f"request for {pipeline_id} not available")
         out = render(request, format=format)

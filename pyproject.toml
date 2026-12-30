@@ -56,13 +56,15 @@ http = [
 ]
 files = [
     "aiofiles",
+    "pyarrow",
+]
+all = [
+    "suze[http,files,warehouse,schedulers]",
 ]
 test = [
     "pytest",
     "pytest-asyncio",
     "hypothesis",
-]
-all = [
     "suze[http,files,warehouse,schedulers]",
 ]
 

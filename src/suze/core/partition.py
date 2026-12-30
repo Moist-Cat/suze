@@ -86,10 +86,10 @@ class Partition:
     """One unit of scheduling: a materialized shard of the parent DAG."""
 
     parent_id: str
-    shard_index: int            # 0-based index within this partition set
-    shard_total: int            # total partitions (for progress reporting)
-    request: "DataRequest"      # materialized: Demux requests sliced
-    demux_ids: list[str]        # which Demuxes were sliced, for debugging
+    shard_index: int  # 0-based index within this partition set
+    shard_total: int  # total partitions (for progress reporting)
+    request: "DataRequest"  # materialized: Demux requests sliced
+    demux_ids: list[str]  # which Demuxes were sliced, for debugging
 
     @property
     def pipeline_id(self) -> str:
@@ -129,13 +129,15 @@ class Partitioner:
         demuxes = self._find_demuxes(request)
         if not demuxes or self.partitions == 1:
             # No demux to slice, or explicit opt-out: identity preserved.
-            return [Partition(
-                parent_id=request.request_id,
-                shard_index=0,
-                shard_total=1,
-                request=request,
-                demux_ids=[],
-            )]
+            return [
+                Partition(
+                    parent_id=request.request_id,
+                    shard_index=0,
+                    shard_total=1,
+                    request=request,
+                    demux_ids=[],
+                )
+            ]
 
         counts = {d.request_id: self._shard_count(d) for d in demuxes}
 
@@ -179,13 +181,15 @@ class Partitioner:
                 probe_state,
                 request_id=f"{request.request_id}#shard-{i}",
             )
-            partitions.append(Partition(
-                parent_id=request.request_id,
-                shard_index=i,
-                shard_total=k,
-                request=materialized,
-                demux_ids=[d.request_id for d in demuxes],
-            ))
+            partitions.append(
+                Partition(
+                    parent_id=request.request_id,
+                    shard_index=i,
+                    shard_total=k,
+                    request=materialized,
+                    demux_ids=[d.request_id for d in demuxes],
+                )
+            )
         return partitions
 
     # ---- DAG walk ----
@@ -218,9 +222,7 @@ class Partitioner:
             )
         requests = load.parameters.get("requests")
         if requests is None:
-            raise ValueError(
-                f"Demux {demux.request_id} has no 'requests' parameter"
-            )
+            raise ValueError(f"Demux {demux.request_id} has no 'requests' parameter")
         if not isinstance(requests, list):
             raise ValueError(
                 f"Demux {demux.request_id} has non-list 'requests' "

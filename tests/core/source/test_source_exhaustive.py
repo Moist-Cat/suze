@@ -6,26 +6,9 @@ import itertools
 import pytest
 
 from suze.core.request import DataRequest
-from suze.core.source import DataSource, FileDataSource, Demultiplexer
+from suze.core.source import DataSource, Demultiplexer
 
 from conftest import FakeCache, StageStub, make_request
-
-
-# ---------------------------------------------------------------------------
-# E4 — FileDataSource extension × ordered matrix
-# ---------------------------------------------------------------------------
-
-EXTENSIONS = ["txt", "json", "csv", "tsv", "log", "parquet", ""]
-
-
-@pytest.mark.parametrize("ext", EXTENSIONS)
-def test_file_load_type_for_extension(ext):
-    from pathlib import Path
-
-    ds = FileDataSource(source_id="file")
-    path = Path(f"data.{ext}" if ext else "data")
-    result = asyncio.run(ds.get_load_type({"file_path": path}, {}))
-    assert result == (ext if ext else "txt")
 
 
 # ---------------------------------------------------------------------------

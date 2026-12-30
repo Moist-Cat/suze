@@ -9,6 +9,7 @@ import asyncio
 import inspect
 from typing import Any, Dict, Optional, Callable
 
+from suze.builtins.storage import MemoryStorage
 import pytest
 
 
@@ -115,6 +116,11 @@ class RecordingObserver:
 @pytest.fixture
 def cache():
     return FakeCache()
+
+
+@pytest.fixture
+def storage():
+    return MemoryStorage()
 
 
 @pytest.fixture

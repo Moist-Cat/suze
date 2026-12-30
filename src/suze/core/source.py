@@ -23,7 +23,7 @@ The framework supports:
 
 from abc import ABC
 from dataclasses import replace
-from typing import Any, Dict, Optional, Callable, ClassVar
+from typing import Any, Dict, Optional, Callable, ClassVar, TYPE_CHECKING
 from pathlib import Path
 import asyncio
 import time
@@ -53,15 +53,13 @@ from suze.builtins.loaders import (
     select,
     merge_all,
     split_loader,
-    text_loader,
-    json_loader,
-    tsv_loader,
-    csv_loader,
-    log_loader,
     http_loader,
     pipe_loader,
 )
 from suze.builtins.transform import drop_transform, rename_transform
+from suze.builtins.file_io import FileLoader
+from suze.builtins.formats import Format
+from suze.builtins.storage import Storage
 from suze.builtins.utils import rolling_hash
 from suze.builtins.enforce import validate_stage
 from suze.builtins.sink import pipe_sink
@@ -72,6 +70,10 @@ from suze.meta.log import get_logger, logged
 from suze.meta.metrics import start_noop_span
 from suze.meta.observe import get_observer
 from suze.core import mod_name
+
+if TYPE_CHECKING:
+    from suze.warehouse.base import Warehouse
+
 
 file_name = mod_name.derive("source", "file")
 logger_name = file_name.derive("logger")
@@ -416,7 +418,9 @@ class DataSource(ABC):
             # All other stages receive data from previous stage
             # and dependencies, and operations are done in-memory
             if inspect.iscoroutinefunction(func):
-                raise ValueError(f"({func}) async functions are not allowed outside load/sink")
+                raise ValueError(
+                    f"({func}) async functions are not allowed outside load/sink"
+                )
             parameters = inspect.signature(func).parameters
 
             if len(parameters) == 1:
@@ -616,7 +620,7 @@ class DataSource(ABC):
                 for dep_req, task in zip(request.dependency_requirements, tasks):
                     rid = dep_req.request_id
                     if rid in dependencies:
-                        msg = f"Duplicate request {rid} on {self.source_id}",
+                        msg = (f"Duplicate request {rid} on {self.source_id}",)
                         raise ValueError(msg)
                     dependencies[rid] = task.result()
 
@@ -1077,70 +1081,196 @@ class WebDataSource(DataSource):
         await self.close()
 
 
+class _UnsetType:
+    """Sentinel for "argument not supplied".
+
+    Distinct from ``None``, which is a valid value at the FileLoader boundary
+    meaning "raw bytes" (for ``format``) or "single file" (for ``glob``).
+    """
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "_UNSET"
+
+
+_UNSET: _UnsetType = _UnsetType()
+
+
 class FileDataSource(DataSource):
-    """Local file data source with pluggable search strategies.
+    """File-backed source. One instance per storage endpoint.
 
-    This data source handles local file operations with automatic format
-    detection based on file extensions. It supports multiple file formats
-    and search strategies optimized for file content.
+    Owns the storage client (and its connection pool), rate limiter, and
+    cache. Path / format / glob are per-request.
 
-    Supported formats:
-        - txt: Plain text files (default)
-        - json: JSON structured data
-        - tsv: Tab-separated values
-        - csv: Comma-separated values
-        - log: Log files (line-based)
+    Why per-endpoint, not per-file: an S3 client is expensive to recreate,
+    API quotas are per endpoint, and cache keys should include the source
+    identity (otherwise two sources sharing a cache directory collide).
 
-    Search strategies:
-        - linear: Sequential scanning (default for most formats)
-        - binary: Binary search for sorted files
+    Default rate limiter is `Semaphore(1)` (sequential). Override with
+    `rate_limiter=asyncio.Semaphore(N)` if your endpoint tolerates parallel
+    fetches. `max_concurrency` bounds parallel *file* reads within one fetch
+    (via `FileLoader`); the source limiter bounds parallel *fetches*.
 
-    Example:
-        >>> file_ds = FileDataSource("local-files")
-        >>> result = await file_ds.fetch({
-        ...     "load": {
-        ...         "parameters": {"file_path": Path("data.json")}
-        ...     },
-        ...     "search": {
-        ...         "parameters": {"query": "search_term"}
-        ...     }
-        ... })
+    Bronze (raw bytes, format=None) and silver (decoded records) are the
+    same source with different `format=`:
+
+        # Bronze — read raw bytes, no decode
+        fs = FileDataSource(storage)
+        req = DataRequest(source=fs, stages={
+            "load": {"parameters": {"path": "bronze/", "glob": "*.bin"}}
+        })  # -> list[bytes]
+
+        # Silver — decode
+        fs = FileDataSource(storage, format=PARQUET)
+        req = DataRequest(source=fs, stages={
+            "load": {"parameters": {"path": "silver/data.parquet"}}
+        })  # -> list[dict]
+
+    Per-request overrides (source defaults are defaults, not bindings):
+
+        req = DataRequest(source=fs, stages={
+            "load": {"parameters": {
+                "path": "bronze/2024-01/",
+                "glob": "*.json",
+                "format": JSON,  # overrides source default
+            }}
+        })
+
+    List without loading (drives a sharded Demultiplexer):
+
+        list_req = DataRequest(source=fs, stages={
+            "load": {"strategy": "list", "parameters": {"path": "bronze/"}}
+        })
     """
 
     def __init__(
         self,
-        *args,
-        **kwargs,
+        storage: Storage,
+        *,
+        format: Format | None = None,
+        glob: str | None = None,
+        max_concurrency: int = 50,
+        source_id: str | None = None,
+        cache=None,
+        rate_limiter=None,
     ):
-        """Initialize a FileDataSource with format-specific loaders."""
-        super().__init__(*args, **kwargs)
+        super().__init__(
+            source_id=source_id,
+            cache=cache,
+            rate_limiter=rate_limiter,
+        )
+        self.storage = storage
+        self.default_format = format
+        self.default_glob = glob
+        self.max_concurrency = max_concurrency
+        self.regs["load"].register("default", self._load)
+        self.regs["load"].register("list", self._list)
 
-        self.regs["load"].register("txt", text_loader)
-        self.regs["load"].register("json", json_loader)
-        self.regs["load"].register("tsv", tsv_loader)
-        self.regs["load"].register("csv", csv_loader)
-        self.regs["load"].register("log", log_loader)
-        self.regs["load"].register("default", text_loader)
+    async def _load(
+        self,
+        *,
+        path: str,
+        format: Format | None | _UnsetType = _UNSET,
+        glob: str | None | _UnsetType = _UNSET,
+    ):
+        """Load one file or a directory.
 
-        self.regs["search"].register("default", linear_search)
-        self.regs["search"].register("linear", linear_search)
-        self.regs["search"].register("binary", binary_search)
-        self.regs["search"].register("text", text_search)
+        ``format`` and ``glob`` default to ``_UNSET``, meaning "use the source's
+        default." Passing ``None`` explicitly overrides to:
 
-    async def get_load_type(self, params, dependencies) -> str:
-        """Auto-detect file type from extension.
+          - ``format=None`` → raw bytes (no decoding). If the source default is
+            a ``Format``, this is how you bypass it.
+          - ``glob=None`` → single file (no directory scan). If the source default
+            is a directory glob, this is how you bypass it.
 
-        Args:
-            params: Request parameters containing 'file_path'
-            dependencies: Unused (kept for API consistency)
+        All four combinations work:
 
-        Returns:
-            File extension as string (e.g., 'json', 'csv', 'txt')
-
-        Note:
-            If no extension is found or the extension is not recognized,
-            defaults to 'txt' for plain text processing.
+            source(default=JSON), request(omitted)    → JSON
+            source(default=JSON), request(None)       → raw bytes
+            source(default=None), request(omitted)    → raw bytes
+            source(default=None), request(JSON)       → JSON
         """
-        del dependencies
-        ext = params["file_path"].suffix.lower().lstrip(".")
-        return ext if ext else "txt"
+        fmt = self.default_format if format is _UNSET else format
+        g = self.default_glob if glob is _UNSET else glob
+
+        loader = FileLoader(
+            self.storage,
+            path,
+            format=fmt,
+            glob=g,
+            max_concurrency=self.max_concurrency,
+        )
+        return await loader.load()
+
+    async def _list(self, *, path: str, glob: str = "*"):
+        return await self.storage.list_paths(path, glob)
+
+
+class DBDataSource(DataSource):
+    """Read-only source backed by a Warehouse.
+
+    Reads go through `Warehouse.query()`. **No write paths exist here.**
+    Warehouse writes are `SatelliteSink` / `BackfillSink` only — keeping
+    arbitrary SQL execution out of `pipe` is the safety boundary that
+    protects your warehouse from a pipeline that "just needs to fix one
+    row". Satellite writes enforce the temporal schema (valid_from/to,
+    hub rows, close-old-version); raw SQL would not.
+
+    No caching by default. Query results depend on warehouse state that
+    changes between pipeline runs; caching would be surprising. Pass an
+    explicit cache if you read a frozen table.
+
+    Default rate limiter is `Semaphore(1)` (sequential). DBs on internal
+    networks have fast I/O — parallel reads mostly add DB load without
+    speeding things up.
+
+    Sharding for large reads:
+
+        # defined at import time — not dynamically per run
+        shards = [
+            DataRequest(source=db, stages={
+                "load": {"parameters": {
+                    "sql": f"SELECT * FROM gold_sales WHERE id % 100 = {i}"
+                }}
+            })
+            for i in range(100)
+        ]
+
+        result = await Demultiplexer("sales-shards").fetch(DataRequest(
+            stages={"load": {"parameters": {"requests": shards}}}
+        ))
+
+    Defining shards statically is what makes them cacheable, debuggable,
+    and Ouroboros-safe: a dynamic generator would recompute its shard
+    layout on every run and invalidate caches.
+
+    Reading from an *external* DB (not the suze warehouse) is a different
+    flow — use `db_loader` in the load stage parameters instead.
+    """
+
+    def __init__(
+        self,
+        warehouse: "Warehouse",
+        *,
+        source_id: str | None = None,
+        cache=None,
+        rate_limiter=None,
+    ):
+        super().__init__(
+            source_id=source_id,
+            cache=cache,
+            rate_limiter=rate_limiter,
+        )
+        self.warehouse = warehouse
+        self.regs["load"].register("default", self._load)
+
+    async def _load(self, *, query: str):
+        # `Warehouse.query` is contractually read-only; this source exposes
+        # no write API. Writes go through SatelliteSink/BackfillSink, which
+        # enforce the temporal schema invariants — a raw SQL path would
+        # bypass those guarantees.
+        #
+        # `to_thread` offloads the sync query; DBs are internal-network
+        # where I/O is fast, so serial execution is acceptable.
+        return await asyncio.to_thread(self.warehouse.query, query)

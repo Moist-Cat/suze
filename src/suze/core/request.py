@@ -79,9 +79,9 @@ class Encoder(json.JSONEncoder):
         candidate = str(o)
         if "at 0x" in candidate:
             raise Exception(
-                f"{candidate} is part of a cache key and it contains a memory address."
-                "This effectively invalidates the cache every time the code runs."
-                "Either explicitly set a `dummy_key` or define the object's __str__ method"
+                f"{candidate} is part of a cache key and it contains a memory address. "
+                "This effectively invalidates the cache every time the code runs. "
+                "Either explicitly set a `dummy_key` or define the object's __str__ method "
                 "with a valid signature."
             )
         return candidate
